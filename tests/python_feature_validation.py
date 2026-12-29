@@ -275,24 +275,37 @@ def main() -> int:
         raise SystemExit("invalid Python precision was not rejected")
 
     if os.environ.get("FASTSASA_BACKEND") == "vulkan":
-        # A Vulkan device without shaderFloat64 must fail loudly when Vulkan
-        # is requested explicitly and fall back to CPU in auto mode.
+        # A Vulkan device without shaderFloat64 still gives the CPU backend's
+        # FP64 Shrake-Rupley areas. FP64 Lee-Richards must fail loudly when
+        # Vulkan is requested explicitly and run on the CPU in auto mode.
+        grid = np.stack(np.meshgrid(*[np.arange(5) * 1.9] * 3), axis=-1).reshape(-1, 3)
+        grid_radii = np.full(len(grid), 1.7)
+        os.environ["FASTSASA_BACKEND"] = "cpu"
+        with SasaEngine() as cpu_engine:
+            _, cpu_sr = cpu_engine.sasa(grid, grid_radii, n_points=100, atom_sasa=True)
+            _, cpu_lr = cpu_engine.lee_richards(grid, grid_radii, atom_sasa=True)
+        os.environ["FASTSASA_BACKEND"] = "vulkan"
         os.environ["FASTSASA_TEST_VULKAN_NO_FP64"] = "1"
         try:
-            try:
-                SasaEngine()
-            except RuntimeError as exc:
-                if "shaderFloat64" not in str(exc):
-                    raise
-            else:
-                raise SystemExit(
-                    "explicit Vulkan engine without FP64 did not report shaderFloat64")
+            with SasaEngine() as engine:
+                _, atoms = engine.sasa(grid, grid_radii, n_points=100, atom_sasa=True)
+                if engine.backend != "vulkan" or not np.array_equal(atoms, cpu_sr):
+                    raise SystemExit("Vulkan FP64 Shrake-Rupley without shaderFloat64 differs from the CPU")
+                try:
+                    engine.lee_richards(grid, grid_radii)
+                except RuntimeError as exc:
+                    if "shaderFloat64" not in str(exc):
+                        raise
+                else:
+                    raise SystemExit(
+                        "explicit Vulkan Lee-Richards without FP64 did not report shaderFloat64")
             os.environ["FASTSASA_BACKEND"] = "auto"
             os.environ["FASTSASA_TEST_DISABLE_CUDA"] = "1"
             with SasaEngine() as fallback_engine:
-                if fallback_engine.backend != "cpu":
-                    raise SystemExit(
-                        "auto engine without FP64 Vulkan did not fall back to CPU")
+                for frames in (grid, np.stack([grid, grid + 0.25, grid])):
+                    _, atoms = fallback_engine.lee_richards(frames, grid_radii, atom_sasa=True)
+                    if not np.array_equal(np.asarray(atoms).reshape(-1, len(grid))[0], np.asarray(cpu_lr).reshape(-1)):
+                        raise SystemExit("auto Lee-Richards without FP64 Vulkan did not fall back to CPU")
         finally:
             os.environ.pop("FASTSASA_TEST_VULKAN_NO_FP64", None)
             os.environ.pop("FASTSASA_TEST_DISABLE_CUDA", None)

@@ -101,17 +101,7 @@ main(void)
         return 77;
     }
 
-    /* Some Vulkan devices (MoltenVK/Metal on Apple GPUs, notably) have no
-     * shaderFloat64 support at all - a real, permanent hardware limit, not a
-     * transient "no GPU" case. Rather than skip this test outright on such
-     * devices, fall back to FP32 so the batch-vs-single-frame consistency
-     * property this test checks still gets real coverage. */
     status = fastsasa_context_set_precision(context, FASTSASA_PRECISION_FP64);
-    if (status == FASTSASA_DEVICE_UNSUPPORTED) {
-        status = fastsasa_context_set_precision(context, FASTSASA_PRECISION_FP32);
-        parameters.precision = FASTSASA_PRECISION_FP32;
-        printf("fastsasa_vulkan_batch_validation,status,info,detail,shaderFloat64 unsupported; validating at FP32\n");
-    }
     if (status != FASTSASA_SUCCESS) {
         fprintf(stderr, "Vulkan precision selection failed: %s\n", fastsasa_last_error());
         fastsasa_context_free(context);
@@ -139,6 +129,18 @@ main(void)
     parameters.n_points = 20;
     status = fastsasa_context_calc_trajectory_soa(
         context, &topology, &frames, &parameters, batch_total, NULL, NULL);
+    /* Some Vulkan devices (MoltenVK/Metal on Apple GPUs, notably) have no
+     * shaderFloat64 at all, which FP64 Lee-Richards needs. Validate it at
+     * FP32 there rather than skipping it. */
+    if (status == FASTSASA_DEVICE_UNSUPPORTED) {
+        parameters.precision = FASTSASA_PRECISION_FP32;
+        status = fastsasa_context_set_precision(context, FASTSASA_PRECISION_FP32);
+        printf("fastsasa_vulkan_batch_validation,status,info,detail,shaderFloat64 unsupported; Lee-Richards at FP32\n");
+        if (status == FASTSASA_SUCCESS) {
+            status = fastsasa_context_calc_trajectory_soa(
+                context, &topology, &frames, &parameters, batch_total, NULL, NULL);
+        }
+    }
     if (status != FASTSASA_SUCCESS ||
         compare_single_frames(context, &topology, &frames, &parameters,
                               NULL, batch_total, NULL) != 0) {

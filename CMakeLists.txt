@@ -1,19 +1,22 @@
 cmake_minimum_required(VERSION 3.18)
 
+# Before project(): with MSVC and a single-configuration generator (Ninja),
+# project() itself defaults to an unoptimized Debug build.
+get_property(FASTSASA_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT FASTSASA_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE AND NOT DEFINED ENV{CMAKE_BUILD_TYPE})
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 project(FastSASA LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(FASTSASA_VERSION "1.0.3" CACHE STRING "FastSASA release version")
+set(FASTSASA_VERSION "1.0.4" CACHE STRING "FastSASA release version")
 
 include(GNUInstallDirs)
 find_package(Threads REQUIRED)
-
-if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
-endif()
 
 option(FASTSASA_ENABLE_CUDA "Build the NVIDIA CUDA backend" ON)
 option(FASTSASA_ENABLE_VULKAN "Build the Vulkan fallback backend when its build tools are available" ON)
@@ -153,9 +156,13 @@ if(FASTSASA_ENABLE_VULKAN)
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_fill_spv
             fastsasa_vk_cell_fill_spv)
         fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/cell_gather.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_gather_spv
-            fastsasa_vk_cell_gather_spv)
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/widen.comp
+            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_widen_spv
+            fastsasa_vk_widen_spv)
+        fastsasa_compile_vulkan_shader(
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/widen.comp
+            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_widen_fp64_spv
+            fastsasa_vk_widen_fp64_spv -DFASTSASA_FP64=1)
         fastsasa_compile_vulkan_shader(
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_cell_list.comp
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_cell_list_32_spv
@@ -181,10 +188,6 @@ if(FASTSASA_ENABLE_VULKAN)
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_count_fp64_spv
             fastsasa_vk_cell_count_fp64_spv -DFASTSASA_FP64=1)
         fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/cell_gather.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_gather_fp64_spv
-            fastsasa_vk_cell_gather_fp64_spv -DFASTSASA_FP64=1)
-        fastsasa_compile_vulkan_shader(
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/cell_fill.comp
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_fill_fp64_spv
             fastsasa_vk_cell_fill_fp64_spv -DFASTSASA_FP64=1)
@@ -208,38 +211,21 @@ if(FASTSASA_ENABLE_VULKAN)
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_exposed_points_cell_list.comp
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_exposed_points_fp64_64_spv
             fastsasa_vk_sr_exposed_points_fp64_64_spv -DFASTSASA_FP64=1 -DSR_LOCAL_SIZE=64)
-        fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w1_spv
-            fastsasa_vk_sr_mask_fp64_w1_spv -DSR_MASK_WORDS=1 -DFASTSASA_FP64=1 --target-env=vulkan1.1)
-        fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w1_spv
-            fastsasa_vk_sr_mask_fp32_w1_spv -DSR_MASK_WORDS=1 --target-env=vulkan1.1)
-        fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w2_spv
-            fastsasa_vk_sr_mask_fp64_w2_spv -DSR_MASK_WORDS=2 -DFASTSASA_FP64=1 --target-env=vulkan1.1)
-        fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w2_spv
-            fastsasa_vk_sr_mask_fp32_w2_spv -DSR_MASK_WORDS=2 --target-env=vulkan1.1)
-        fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w3_spv
-            fastsasa_vk_sr_mask_fp64_w3_spv -DSR_MASK_WORDS=3 -DFASTSASA_FP64=1 --target-env=vulkan1.1)
-        fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w3_spv
-            fastsasa_vk_sr_mask_fp32_w3_spv -DSR_MASK_WORDS=3 --target-env=vulkan1.1)
-        fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w4_spv
-            fastsasa_vk_sr_mask_fp64_w4_spv -DSR_MASK_WORDS=4 -DFASTSASA_FP64=1 --target-env=vulkan1.1)
-        fastsasa_compile_vulkan_shader(
-            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w4_spv
-            fastsasa_vk_sr_mask_fp32_w4_spv -DSR_MASK_WORDS=4 --target-env=vulkan1.1)
+        # Mask SR shaders, one per 64-point word count (1-16 words: up to 1,024 points).
+        set(FASTSASA_VULKAN_MASK_HEADERS)
+        foreach(words RANGE 1 16)
+            fastsasa_compile_vulkan_shader(
+                ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
+                ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w${words}_spv
+                fastsasa_vk_sr_mask_fp64_w${words}_spv -DSR_MASK_WORDS=${words} -DFASTSASA_FP64=1)
+            fastsasa_compile_vulkan_shader(
+                ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/sr_mask.comp
+                ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w${words}_spv
+                fastsasa_vk_sr_mask_fp32_w${words}_spv -DSR_MASK_WORDS=${words})
+            list(APPEND FASTSASA_VULKAN_MASK_HEADERS
+                ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w${words}_spv.h
+                ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w${words}_spv.h)
+        endforeach()
         fastsasa_compile_vulkan_shader(
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan/lee_richards_cell.comp
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_lee_richards_cell_fp64_spv
@@ -253,14 +239,14 @@ if(FASTSASA_ENABLE_VULKAN)
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_count_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_scan_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_fill_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_gather_spv.h
+            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_widen_spv.h
+            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_widen_fp64_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_cell_list_32_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_cell_list_64_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_cell_list_sg_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_lee_richards_cell_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_lee_richards_reduce_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_count_fp64_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_gather_fp64_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_cell_fill_fp64_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_cell_list_fp64_32_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_cell_list_fp64_64_spv.h
@@ -268,14 +254,7 @@ if(FASTSASA_ENABLE_VULKAN)
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_lee_richards_cell_fp64_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_lee_richards_reduce_fp64_spv.h
             ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_exposed_points_fp64_64_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w1_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w1_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w2_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w2_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w3_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w3_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp64_w4_spv.h
-            ${FASTSASA_VULKAN_GENERATED_DIR}/fastsasa_vk_sr_mask_fp32_w4_spv.h)
+            ${FASTSASA_VULKAN_MASK_HEADERS})
         add_custom_target(fastsasa_vulkan_shaders DEPENDS ${FASTSASA_VULKAN_HEADERS})
         set(FASTSASA_VULKAN_SOURCE
             src/fastsasa_vulkan.cc
@@ -649,6 +628,27 @@ if(FASTSASA_BUILD_NATIVE_TESTS)
                 $<$<NOT:$<PLATFORM_ID:Windows>>:m>
         )
     endif()
+    if(FASTSASA_ENABLE_CUDA OR FASTSASA_HAVE_VULKAN)
+        add_executable(fastsasa_trajectory_lanes_validate
+            tests/trajectory_lanes_validation.c
+        )
+        target_link_libraries(fastsasa_trajectory_lanes_validate
+            PRIVATE
+                fastsasa
+                $<$<NOT:$<PLATFORM_ID:Windows>>:m>
+        )
+    endif()
+    # Recovery after rejected input, changing system sizes on one context, and
+    # contexts on several threads, for every backend of the build.
+    add_executable(fastsasa_robustness_validate
+        tests/robustness_validation.cc
+    )
+    target_link_libraries(fastsasa_robustness_validate
+        PRIVATE
+            fastsasa
+            Threads::Threads
+            $<$<NOT:$<PLATFORM_ID:Windows>>:m>
+    )
     if(FASTSASA_HAVE_VULKAN)
         add_executable(fastsasa_vulkan_batch_validate
             tests/vulkan_batch_validation.c
@@ -836,6 +836,42 @@ if(FASTSASA_BUILD_NATIVE_TESTS)
     set_tests_properties(fastsasa_cpu_mask_kernel
         PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} LABELS "cpu;release"
     )
+    add_test(NAME fastsasa_robustness_cpu
+        COMMAND $<TARGET_FILE:fastsasa_robustness_validate> cpu
+    )
+    set_tests_properties(fastsasa_robustness_cpu PROPERTIES LABELS "cpu;release")
+    if(FASTSASA_ENABLE_CUDA)
+        add_test(NAME fastsasa_robustness_cuda
+            COMMAND $<TARGET_FILE:fastsasa_robustness_validate> cuda
+        )
+        set_tests_properties(fastsasa_robustness_cuda PROPERTIES LABELS "gpu;release")
+    endif()
+    if(FASTSASA_HAVE_VULKAN)
+        add_test(NAME fastsasa_robustness_vulkan
+            COMMAND $<TARGET_FILE:fastsasa_robustness_validate> vulkan
+        )
+        set_tests_properties(fastsasa_robustness_vulkan PROPERTIES LABELS "vulkan")
+    endif()
+    # Per-atom identity of every GPU backend present with the CPU reference.
+    if(FASTSASA_ENABLE_CUDA OR FASTSASA_HAVE_VULKAN)
+        add_test(NAME fastsasa_backend_bit_identity
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/backend_bit_identity_validation.py
+                    --library $<TARGET_FILE:fastsasa_native>
+                    --python-dir ${CMAKE_CURRENT_SOURCE_DIR}/python
+                    --fastsasa $<TARGET_FILE:fastsasa_cli>
+        )
+        set(FASTSASA_IDENTITY_LABELS "")
+        if(FASTSASA_ENABLE_CUDA)
+            list(APPEND FASTSASA_IDENTITY_LABELS gpu release)
+        endif()
+        if(FASTSASA_HAVE_VULKAN)
+            list(APPEND FASTSASA_IDENTITY_LABELS vulkan)
+        endif()
+        set_tests_properties(fastsasa_backend_bit_identity
+            PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                       LABELS "${FASTSASA_IDENTITY_LABELS}"
+        )
+    endif()
     add_test(NAME fastsasa_python_feature_cpu
         COMMAND ${CMAKE_COMMAND} -E env
                 FASTSASA_BACKEND=cpu
@@ -861,6 +897,12 @@ if(FASTSASA_BUILD_NATIVE_TESTS)
         )
         add_test(NAME fastsasa_vulkan_batch
             COMMAND $<TARGET_FILE:fastsasa_vulkan_batch_validate>
+        )
+        add_test(NAME fastsasa_trajectory_lanes_vulkan
+            COMMAND $<TARGET_FILE:fastsasa_trajectory_lanes_validate>
+        )
+        set_tests_properties(fastsasa_trajectory_lanes_vulkan
+            PROPERTIES ENVIRONMENT "FASTSASA_BACKEND=vulkan" LABELS "vulkan"
         )
         set_tests_properties(fastsasa_vulkan_batch
             PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
@@ -921,6 +963,9 @@ if(FASTSASA_BUILD_NATIVE_TESTS)
         add_test(NAME fastsasa_selected_center
             COMMAND $<TARGET_FILE:fastsasa_selected_center_validate>
         )
+        add_test(NAME fastsasa_trajectory_lanes
+            COMMAND $<TARGET_FILE:fastsasa_trajectory_lanes_validate>
+        )
         add_test(NAME fastsasa_context_isolation
             COMMAND $<TARGET_FILE:fastsasa_context_isolation_validate>
         )
@@ -933,12 +978,6 @@ if(FASTSASA_BUILD_NATIVE_TESTS)
                     --python-dir ${CMAKE_CURRENT_SOURCE_DIR}/python
                     --fastsasa $<TARGET_FILE:fastsasa_cli>
         )
-        add_test(NAME fastsasa_backend_bit_identity
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/backend_bit_identity_validation.py
-                    --library $<TARGET_FILE:fastsasa_native>
-                    --python-dir ${CMAKE_CURRENT_SOURCE_DIR}/python
-                    --fastsasa $<TARGET_FILE:fastsasa_cli>
-        )
         add_test(NAME fastsasa_trajectory_selection_optional
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/trajectory_selection_validation.py
                     --fastsasa $<TARGET_FILE:fastsasa_cli>
@@ -946,10 +985,10 @@ if(FASTSASA_BUILD_NATIVE_TESTS)
         set_tests_properties(
             fastsasa_cuda_boundary
             fastsasa_selected_center
+            fastsasa_trajectory_lanes
             fastsasa_context_isolation
             fastsasa_autotune_dispatch
             fastsasa_python_feature_gpu
-            fastsasa_backend_bit_identity
             PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} LABELS "gpu;release"
         )
         set_tests_properties(fastsasa_trajectory_selection_optional

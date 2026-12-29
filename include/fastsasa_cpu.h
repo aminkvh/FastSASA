@@ -60,9 +60,9 @@ int fastsasa_cpu_shrake_rupley_centers(int n_atoms,
                                        int n_centers,
                                        double *sasa);
 
-/* Mask-accelerated exact Shrake-Rupley (FP64 only, n_points <= 255). Same
+/* Mask-accelerated exact Shrake-Rupley (FP64, n_points <= 1024). Same
  * result as fastsasa_cpu_shrake_rupley bit for bit; typically 3-4x faster on
- * the CPU. The one-time direction table (~43 ms at 128 points) is cached per
+ * the CPU. The one-time direction table (~6 ms at 128 points) is cached per
  * process. fastsasa_cpu_shrake_rupley selects this kernel automatically once
  * the work in the process repays that build, or always/never with
  * FASTSASA_CPU_KERNEL=mask|reference; fastsasa_cpu_mask_policy() reports
@@ -76,6 +76,27 @@ int fastsasa_cpu_shrake_rupley_mask(int n_atoms,
                                     const double *test_points,
                                     int n_threads,
                                     double *sasa);
+/* Neighbour-list cells are this much wider than the largest reach, so that
+ * rounding in floor((x - min) / cell) cannot put an overlapping pair more
+ * cells apart than the stencil covers: the quotient is off by a few units in
+ * the last place of (box / cell), which reaches 0.1% only for grids of more
+ * than about 1,000 cells to a side in FP32 and never in FP64. The Vulkan
+ * backend, whose FP32 shaders also decide FP64 results on some devices,
+ * widens the cells of such grids further. */
+#define FASTSASA_CELL_PAD 1.001
+
+/* Centre distance below which a neighbour's cap direction is not trusted and
+ * all its points go through the exact test: (6 + 9 R_max / R_i) u extent /
+ * dot_pad, with u = 2^-24 and extent bounding the box-local coordinates.
+ * Derivation at kDotPad in src/fastsasa_cpu_mask.cc; the GPU kernels
+ * evaluate the same formula. */
+#define FASTSASA_FLOAT_UNIT 5.9604644775390625e-8
+static inline double
+fastsasa_cpu_mask_near_distance(double extent, double radius, double max_radius, double dot_pad)
+{
+    return (6.0 + 9.0 * max_radius / radius) * FASTSASA_FLOAT_UNIT * extent / dot_pad;
+}
+
 int fastsasa_cpu_mask_policy(int n_atoms, int n_points, const double *test_points, int n_threads);
 
 /* Read-only view of the cached direction table, for backends that run the

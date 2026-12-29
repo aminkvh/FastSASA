@@ -4,6 +4,11 @@
 // built like the CUDA backend's (count, exclusive scan, fill) so neighbour
 // traversal streams a contiguous index range instead of chasing a linked
 // list, whose dependent loads left the SR shader latency-bound.
+//
+// A launch holds one or more frames of frame_atoms atoms each. They share the
+// grid dimensions, every frame's grid starts at its own origin, and the grids
+// are stacked along z; the SR shaders clip their stencils to their own
+// frame's layers, so frames never see each other.
 
 #ifdef FASTSASA_FP64
 #extension GL_ARB_gpu_shader_fp64 : require
@@ -18,6 +23,10 @@ layout(set = 0, binding = 0, std430) readonly buffer Atoms {
     vec4 values[];
 } atoms;
 
+layout(set = 0, binding = 6, std430) readonly buffer FrameOrigins {
+    vec4 values[];
+} frame_origins;
+
 layout(set = 0, binding = 7, std430) buffer CellCounts {
     int values[];
 } cell_counts;
@@ -30,11 +39,10 @@ layout(push_constant) uniform Parameters {
     uint dim_x;
     uint dim_y;
     uint dim_z;
+    uint frame_atoms;
+    uint frame_centers;
     float probe_radius;
     float cell_size;
-    float min_x;
-    float min_y;
-    float min_z;
     float margin;
 } params;
 
@@ -43,13 +51,14 @@ void main()
     const uint atom_index = gl_GlobalInvocationID.x + params.base_index;
     if (atom_index >= params.atom_count) return;
 
-    const vec3 relative = (atoms.values[atom_index].xyz -
-                           vec3(params.min_x, params.min_y, params.min_z)) /
-                          params.cell_size;
+    // `precise` here and in cell_fill.comp: both must pick the same cell.
+    const uint frame = atom_index / params.frame_atoms;
+    precise vec3 relative = (atoms.values[atom_index].xyz - frame_origins.values[frame].xyz) /
+                            params.cell_size;
     const ivec3 cell = clamp(ivec3(floor(relative)), ivec3(0),
                              ivec3(int(params.dim_x) - 1, int(params.dim_y) - 1,
                                    int(params.dim_z) - 1));
     const uint cell_index = uint(cell.x) + params.dim_x *
-                            (uint(cell.y) + params.dim_y * uint(cell.z));
+                            (uint(cell.y) + params.dim_y * (uint(cell.z) + params.dim_z * frame));
     atomicAdd(cell_counts.values[cell_index], 1);
 }

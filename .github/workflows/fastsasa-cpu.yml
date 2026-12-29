@@ -105,6 +105,34 @@ jobs:
           name: fastsasa-linux-x64-cpu-vulkan
           path: dist-vulkan
 
+  source-package:
+    name: Build and test from the source package alone
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslc libvulkan-dev
+          python -m pip install build numpy
+      - name: Build and unpack the source package
+        run: |
+          python -m build --sdist --outdir "${{ runner.temp }}/sdist"
+          mkdir "${{ runner.temp }}/unpacked"
+          tar -xzf "${{ runner.temp }}"/sdist/*.tar.gz -C "${{ runner.temp }}/unpacked" --strip-components=1
+      - name: Configure, build and test the unpacked source
+        working-directory: ${{ runner.temp }}/unpacked
+        run: |
+          cmake -S . -B build \
+            -DFASTSASA_ENABLE_CUDA=OFF \
+            -DFASTSASA_ENABLE_VULKAN=ON \
+            -DFASTSASA_BUILD_NATIVE_TESTS=ON
+          cmake --build build -j2
+          ctest --test-dir build --output-on-failure -L release
+
   rhel-family:
     name: RHEL-family build and validation (Rocky Linux 9, CPU + Vulkan)
     runs-on: ubuntu-latest

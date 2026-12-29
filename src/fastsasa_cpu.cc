@@ -1,4 +1,5 @@
 #include "fastsasa.h"
+#include "fastsasa_backend_internal.h"
 #include "fastsasa_cpu.h"
 #include "fastsasa_cpu_pool.h"
 #include "fastsasa_exact_math.h"
@@ -162,6 +163,23 @@ private:
     double cell_size_;
     std::unordered_map<cell_key, std::vector<int>, cell_hash> cells_;
 };
+
+extern "C" void
+fastsasa_cpu_parallel_for(int n, void (*body)(void *context, int index), void *context)
+{
+    if (n <= 0) return;
+    std::atomic<int> next(0);
+    const auto work = [&](int) {
+        for (int i = next.fetch_add(1); i < n; i = next.fetch_add(1)) body(context, i);
+    };
+    try {
+        fastsasa_cpu::WorkerPool::run(std::min(n, std::max(1, fastsasa_cpu_default_threads())), work);
+    } catch (...) {
+        /* No (more) threads to be had: those that did start have finished,
+         * and whatever is left runs here. C callers cannot catch. */
+        work(0);
+    }
+}
 
 static double
 maximum_radius(const double *radii,

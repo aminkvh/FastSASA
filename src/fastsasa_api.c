@@ -5,6 +5,7 @@
 #include "fastsasa_backend_internal.h"
 #include "fastsasa_device.h"
 #ifdef FASTSASA_HAVE_VULKAN
+#include "fastsasa_cpu.h"
 #include "fastsasa_vulkan_internal.h"
 #endif
 
@@ -31,6 +32,7 @@ struct fastsasa_context {
     long frames_seen;
 #ifdef FASTSASA_HAVE_VULKAN
     fastsasa_vk_context *vulkan;
+    int automatic;                        /* Vulkan chosen by "auto", not by name */
     double *vk_xyz;
     double *vk_radii;
     double *vk_points;
@@ -304,6 +306,49 @@ vulkan_use_fp64(const fastsasa_context *context, const fastsasa_sr_input *input)
     return context->precision == FASTSASA_PRECISION_FP64;
 }
 
+/* FP64 Lee-Richards on a device without shaderFloat64: refused when Vulkan
+ * was asked for by name; an automatically chosen context runs it on the CPU
+ * backend, frame by frame into vk_areas, as automatic selection promises.
+ * Expects prepare_vulkan_input()'s arrays, with n_frames frames in vk_xyz. */
+static int
+vulkan_lee_richards_without_fp64(fastsasa_context *context,
+                                 const fastsasa_sr_input *input,
+                                 int n_frames,
+                                 uint32_t center_count,
+                                 int compact_centers)
+{
+    const size_t atoms = (size_t)input->n_atoms;
+    double *work;
+    int *centers;
+    int status = FASTSASA_SUCCESS;
+
+    if (!context->automatic) {
+        set_api_error("Vulkan device does not support shaderFloat64, which FP64 Lee-Richards needs; "
+                      "select FP32 or use the CPU backend");
+        return FASTSASA_DEVICE_UNSUPPORTED;
+    }
+    work = (double *)malloc(3u * atoms * sizeof(double));
+    centers = (int *)malloc((size_t)center_count * sizeof(int));
+    if (work == NULL || centers == NULL) status = FASTSASA_MEMORY_ERROR;
+    for (uint32_t center = 0; status == FASTSASA_SUCCESS && center < center_count; ++center) {
+        centers[center] = compact_centers ? (int)context->vk_centers[center] : (int)center;
+    }
+    for (int frame = 0; status == FASTSASA_SUCCESS && frame < n_frames; ++frame) {
+        const double *xyz = context->vk_xyz + 3u * atoms * (size_t)frame;
+
+        for (size_t atom = 0; atom < atoms; ++atom) {
+            for (size_t axis = 0; axis < 3u; ++axis) work[axis * atoms + atom] = xyz[3u * atom + axis];
+        }
+        status = fastsasa_cpu_lee_richards_centers(input->n_atoms, input->n_points, work, work + atoms,
+                                                   work + 2u * atoms, context->vk_radii, 0, centers,
+                                                   (int)center_count,
+                                                   context->vk_areas + (size_t)center_count * (size_t)frame);
+    }
+    free(centers);
+    free(work);
+    return status;
+}
+
 static int
 run_vulkan(fastsasa_context *context,
            const fastsasa_sr_input *input,
@@ -325,6 +370,12 @@ run_vulkan(fastsasa_context *context,
     }
 
     use_fp64 = vulkan_use_fp64(context, input);
+    if (lee_richards && use_fp64 && !fastsasa_vk_supports_fp64(context->vulkan)) {
+        status = vulkan_lee_richards_without_fp64(context, input, 1, center_count, compact_centers);
+        return status != FASTSASA_SUCCESS ? status
+                                          : finish_vulkan_result(context, input, center_count, compact_centers,
+                                                                 sasa, total_sasa);
+    }
     if (lee_richards) {
         if (compact_centers) {
             vk_status = fastsasa_vk_lee_richards_centers(
@@ -434,7 +485,11 @@ fastsasa_context_vulkan_frames(fastsasa_context *context,
     {
         const int use_fp64 = vulkan_use_fp64(context, input);
 
-        if (lee_richards) {
+        if (lee_richards && use_fp64 && !fastsasa_vk_supports_fp64(context->vulkan)) {
+            status = vulkan_lee_richards_without_fp64(context, input, n_frames, center_count, compact_centers);
+            if (status != FASTSASA_SUCCESS) return status;
+            vk_status = 0;
+        } else if (lee_richards) {
             if (compact_centers) {
                 vk_status = fastsasa_vk_lee_richards_center_frames(
                     context->vulkan, context->vk_xyz, context->vk_radii,
@@ -618,6 +673,7 @@ fastsasa_context_create(fastsasa_context **output)
 
         if (fastsasa_vk_context_create(&context->vulkan, device_index) == 0) {
             context->backend = FASTSASA_BACKEND_VULKAN;
+            context->automatic = backend_is(request, "auto");
             *output = context;
             set_api_error("");
             return FASTSASA_SUCCESS;
@@ -665,8 +721,8 @@ fastsasa_context_set_precision(fastsasa_context *context, int precision)
 #ifdef FASTSASA_HAVE_VULKAN
     if (context->backend == FASTSASA_BACKEND_VULKAN &&
         precision == FASTSASA_PRECISION_FP64 &&
-        !fastsasa_vk_supports_fp64(context->vulkan)) {
-        set_api_error("Vulkan device does not support shaderFloat64; select FP32 or use the CPU backend");
+        !fastsasa_vk_supports_fp64_sr(context->vulkan)) {
+        set_api_error("Vulkan device cannot give FP64 results; select FP32 or use the CPU backend");
         return FASTSASA_DEVICE_UNSUPPORTED;
     }
 #endif
@@ -748,6 +804,50 @@ fastsasa_context_last_cell_profile(fastsasa_context *context,
 }
 
 fastsasa_context **
+fastsasa_context_lanes(fastsasa_context *primary, int *n)
+{
+    int lane;
+
+    if (primary == NULL || n == NULL || *n < 1) return NULL;
+    if (primary->lanes == NULL || primary->n_lanes < *n) {
+        fastsasa_context **lanes = (fastsasa_context **)realloc(primary->lanes, sizeof(*lanes) * (size_t)*n);
+
+        if (lanes == NULL) return NULL;
+        primary->lanes = lanes;
+        lanes[0] = primary;
+        if (primary->n_lanes < 1) primary->n_lanes = 1;
+        while (primary->n_lanes < *n &&
+               fastsasa_context_create(&lanes[primary->n_lanes]) == FASTSASA_SUCCESS) {
+            ++primary->n_lanes;
+        }
+        if (primary->n_lanes < *n) *n = primary->n_lanes;
+    }
+    /* The primary's precision may have changed since the lanes were made. */
+    for (lane = 1; lane < *n; ++lane) {
+        if (fastsasa_context_set_precision(primary->lanes[lane], primary->precision) != FASTSASA_SUCCESS) return NULL;
+    }
+    return primary->lanes;
+}
+
+int
+fastsasa_context_merged_submit(fastsasa_context *context, const fastsasa_sr_input *input,
+                               int n_frames, int fresh, int *accepted)
+{
+    fastsasa_device_sr_input device_input;
+
+    if (context->backend != FASTSASA_BACKEND_CUDA) return FASTSASA_DEVICE_UNSUPPORTED;
+    copy_input(&device_input, input, context->precision);
+    return fastsasa_device_context_merged_submit(context->cuda, &device_input, n_frames, fresh, accepted);
+}
+
+int
+fastsasa_context_merged_wait(fastsasa_context *context, const double **areas)
+{
+    if (context->backend != FASTSASA_BACKEND_CUDA) return FASTSASA_DEVICE_UNSUPPORTED;
+    return fastsasa_device_context_merged_wait(context->cuda, areas);
+}
+
+fastsasa_context **
 fastsasa_context_frame_lanes(fastsasa_context *primary, int n_frames, int *n_lanes)
 {
     int wanted;
@@ -764,24 +864,9 @@ fastsasa_context_frame_lanes(fastsasa_context *primary, int n_frames, int *n_lan
     primary->frames_seen += n_frames;
     *n_lanes = granted > 1 ? granted : 1;
     if (granted <= 1) return NULL;
-    if (primary->lanes == NULL || primary->n_lanes < granted) {
-        fastsasa_context **lanes = (fastsasa_context **)realloc(primary->lanes, sizeof(*lanes) * (size_t)granted);
-        int lane = primary->n_lanes > 1 ? primary->n_lanes : 1;
-
-        if (lanes == NULL) return NULL;
-        primary->lanes = lanes;
-        lanes[0] = primary;
-        if (primary->n_lanes < 1) primary->n_lanes = 1;
-        for (; lane < granted; ++lane) {
-            if (fastsasa_context_create(&lanes[lane]) != FASTSASA_SUCCESS) return NULL;
-            primary->n_lanes = lane + 1;
-        }
-    }
-    /* The primary's precision may have changed since the lanes were made. */
-    for (int lane = 1; lane < granted; ++lane) {
-        if (fastsasa_context_set_precision(primary->lanes[lane], primary->precision) != FASTSASA_SUCCESS) return NULL;
-    }
-    return primary->lanes;
+    fastsasa_context **lanes = fastsasa_context_lanes(primary, &granted);
+    *n_lanes = granted;
+    return granted > 1 ? lanes : NULL;
 }
 
 int fastsasa_host_alloc(void **ptr, size_t bytes)

@@ -27,6 +27,25 @@
 
 layout(local_size_x = SR_LOCAL_SIZE) in;
 
+/* CERTIFIED (FP32 build only): FP64 results without shaderFloat64. A test
+ * closer to its threshold than params.margin leaves the point uncertain, and
+ * an atom with an uncertain point that no neighbour buries for certain is
+ * returned as COUNT_UNCERTAIN for the host to recompute; see
+ * certified_margin() in fastsasa_vulkan.cc. */
+#ifdef FASTSASA_FP64
+const bool CERTIFIED = false;
+/* Where the FP32 prefilter's point comes from: placed in FP32, with the FP64
+ * point formed only for tests within the margin, or rounded from an FP64 point
+ * formed once per point. Each is about 10 % faster on some devices; the
+ * counts are the same. */
+layout(constant_id = 1) const bool PLACE_FP32 = true;
+#else
+layout(constant_id = 0) const bool CERTIFIED = false;
+#endif
+#define COUNT_UNCERTAIN 0xfffffffeu
+/* added to a lane's count: above any point count, at most 256 lanes */
+#define UNCERTAIN_FLAG 0x800000u
+
 shared uint exposed_counts[SR_LOCAL_SIZE];
 /* Index ranges of the 27 neighbouring cells, resolved once per atom so each
  * point test loops over ready-made ranges instead of recomputing cell
@@ -50,9 +69,12 @@ layout(set = 0, binding = 3, std430) readonly buffer CellAtoms {
 layout(set = 0, binding = 4, std430) readonly buffer Centers {
     uint values[];
 } centers;
-layout(set = 0, binding = 5, std430) writeonly buffer Areas {
-    float values[];
-} areas;
+layout(set = 0, binding = 5, std430) writeonly buffer ExposedCounts {
+    uint values[];
+} exposed_out;
+layout(set = 0, binding = 6, std430) readonly buffer FrameOrigins {
+    vec4 values[];
+} frame_origins;
 /* Single-precision, grid-local shadow of the atoms (xyz plus expanded
  * radius squared). FP64 uses it for the hybrid prefilter (see the margin
  * comments below); FP32 uses it as its only neighbour record, so each test
@@ -75,22 +97,46 @@ layout(push_constant) uniform Parameters {
     uint dim_x;
     uint dim_y;
     uint dim_z;
+    uint frame_atoms;
+    uint frame_centers;
     float probe_radius;
     float cell_size;
-    float min_x;
-    float min_y;
-    float min_z;
     float margin;
 } params;
 
+#ifdef FASTSASA_FP64
+/* The CPU reference skips neighbours whose spheres do not overlap. A point in
+ * the direction of one that just touches could still round to "buried", so a
+ * burial counts only after the same check. */
+bool spheres_overlap(vec3 a, float radius_a, vec3 b, float radius_b)
+{
+    precise vec3 delta = a - b;
+    precise float distance2 = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+    precise float reach = radius_a + radius_b;
+    precise float reach2 = reach * reach;
+    return distance2 < reach2;
+}
+
+
+/* d2 < ri2 + rj2 leaves 2 ri rj to spare; the margin covers the float error.
+ * Used with PLACE_FP32 only: on AMD the FP64 check alone measured faster. */
+bool surely_overlap(f32vec3 a, float32_t radius_a, f32vec4 b, float32_t margin)
+{
+    const f32vec3 delta = a - b.xyz;
+    return dot(delta, delta) + margin < radius_a * radius_a + b.w;
+}
+#endif
 void main()
 {
 #ifdef SR_SUBGROUP_ATOMS
     const uint lane = gl_SubgroupInvocationID;
     const uint lanes = gl_SubgroupSize;
     const uint range_base = gl_SubgroupID * 27u;
-    const uint output_index = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID +
-                              params.base_index;
+    // The minimum changes nothing, but tells the compiler that the index, and so
+    // the atom and its frame's origin, is the same for the whole subgroup:
+    // about 15 % faster on AMD.
+    const uint output_index = subgroupMin(gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID +
+                                          params.base_index);
 #else
     const uint lane = gl_LocalInvocationID.x;
     const uint lanes = gl_WorkGroupSize.x;
@@ -99,11 +145,13 @@ void main()
 #endif
     if (output_index >= params.center_count) return;
 
-    const uint atom_index = centers.values[output_index];
+    const uint frame = output_index / params.frame_centers;
+    const uint atom_index = frame * params.frame_atoms +
+                            centers.values[output_index - frame * params.frame_centers];
+    const vec3 origin = frame_origins.values[frame].xyz;
     const vec4 atom = atoms.values[atom_index];
     const float expanded_radius = atom.w + params.probe_radius;
-    const vec3 relative = (atom.xyz - vec3(params.min_x, params.min_y, params.min_z)) /
-                          params.cell_size;
+    const vec3 relative = (atom.xyz - origin) / params.cell_size;
     const ivec3 atom_cell = clamp(ivec3(floor(relative)), ivec3(0),
                                   ivec3(int(params.dim_x) - 1,
                                         int(params.dim_y) - 1,
@@ -121,7 +169,7 @@ void main()
         if (cz >= 0 && cz < int(params.dim_z) && cy >= 0 && cy < int(params.dim_y) &&
             cx >= 0 && cx < int(params.dim_x)) {
             const uint cell_index = uint(cx) + params.dim_x *
-                                    (uint(cy) + params.dim_y * uint(cz));
+                                    (uint(cy) + params.dim_y * (uint(cz) + params.dim_z * frame));
             first = uint(cell_offsets.values[cell_index]);
             last = uint(cell_offsets.values[cell_index + 1u]);
         }
@@ -136,26 +184,39 @@ void main()
 #endif
 
     uint exposed = 0u;
+    bool any_uncertain = false;
 #ifdef FASTSASA_FP64
     /* On consumer GPUs FP64 runs at a small fraction of the FP32 rate, so
-     * each point/neighbor test first runs in FP32 against a conservative
-     * uncertainty margin; only margin-ambiguous tests re-run the exact FP64
+     * each point/neighbor test first runs in FP32 against the margin of
+     * certified_margin(); only tests within it re-run the exact FP64
      * expression, keeping exposure counts bit-identical to pure FP64. */
     const float32_t margin32 = float32_t(params.margin);
+    const f32vec3 local_f = f32vec3(atom.xyz - origin);
+    const float32_t radius_f = float32_t(expanded_radius);
+#else
+    const vec3 local = atom.xyz - origin;
 #endif
     for (uint point_index = lane; point_index < params.point_count; point_index += lanes) {
+        const vec3 sphere_point = sphere_points.values[point_index].xyz;
+#ifdef FASTSASA_FP64
         // Same operation order as the CPU reference (x + r*t per axis);
         // `precise` keeps the compiler from fusing the multiply-add.
-        precise vec3 point = atom.xyz + sphere_points.values[point_index].xyz *
-                                        expanded_radius;
-#ifdef FASTSASA_FP64
-        // The prefilter shadow is grid-local, so the point is shifted the
-        // same way before the FP32 comparison.
-        const f32vec3 point_f = f32vec3(point - vec3(params.min_x, params.min_y, params.min_z));
+        precise vec3 point;
+        // The prefilter shadow is grid-local, so its point is too.
+        f32vec3 point_f;
+        if (PLACE_FP32) {
+            point_f = local_f + f32vec3(sphere_point) * radius_f;
+        } else {
+            point = atom.xyz + sphere_point * expanded_radius;
+            point_f = f32vec3(point - origin);
+        }
 #else
-        const vec3 point_f = point - vec3(params.min_x, params.min_y, params.min_z);
+        // `precise`, like the test below: sr_mask.comp evaluates the same
+        // expressions, so both FP32 kernels decide every point alike.
+        precise vec3 point_f = local + sphere_point * expanded_radius;
 #endif
         bool buried = false;
+        bool uncertain = false;
         for (uint ordinal = 0u; ordinal < 27u && !buried; ++ordinal) {
             const uint first = cell_first[range_base + ordinal];
             const uint last = cell_last[range_base + ordinal];
@@ -173,24 +234,36 @@ void main()
                                 break;
                             }
                             if (diff <= margin32) {
+                            if (PLACE_FP32) point = atom.xyz + sphere_point * expanded_radius;
                             const vec4 neighbor = atoms.values[neighbor_index];
                             const float neighbor_radius = neighbor.w + params.probe_radius;
                             precise vec3 delta = point - neighbor.xyz;
                             precise float distance2 = delta.x * delta.x + delta.y * delta.y +
                                                       delta.z * delta.z;
                             precise float radius2 = neighbor_radius * neighbor_radius;
-                            if (distance2 < radius2) {
+                            if (distance2 < radius2 &&
+                                ((PLACE_FP32 && surely_overlap(local_f, radius_f, shadow, margin32)) ||
+                                 spheres_overlap(atom.xyz, expanded_radius, neighbor.xyz, neighbor_radius))) {
                                 buried = true;
                                 break;
                             }
                             }
 #else
-                            // FP32: one shadow load per test, fused
-                            // arithmetic allowed (FP32 is not held to bit
-                            // identity, only to its documented tolerance).
+                            // FP32: one shadow load per test. fma() results that
+                            // reach a `precise` variable are the same in every
+                            // shader.
                             const vec4 shadow = atoms_f_sorted.values[slot];
-                            const vec3 delta_f = point_f - shadow.xyz;
-                            if (dot(delta_f, delta_f) < shadow.w) {
+                            precise vec3 delta_f = point_f - shadow.xyz;
+                            precise float distance2_f = fma(delta_f.x, delta_f.x,
+                                                            fma(delta_f.y, delta_f.y, delta_f.z * delta_f.z));
+                            if (CERTIFIED) {
+                                precise float diff = distance2_f - shadow.w;
+                                if (diff < -params.margin) {
+                                    buried = true;
+                                    break;
+                                }
+                                if (diff <= params.margin) uncertain = true;
+                            } else if (distance2_f < shadow.w) {
                                 buried = true;
                                 break;
                             }
@@ -200,14 +273,20 @@ void main()
                 }
             }
         }
-        if (!buried) ++exposed;
+        if (!buried) {
+            ++exposed;
+            if (uncertain) any_uncertain = true;
+        }
     }
+    if (CERTIFIED && any_uncertain) exposed += UNCERTAIN_FLAG;
 
     // The exposed-point count is exact in both precisions; the host applies
     // the 4*pi*r^2*count/n area formula in FP64 for CUDA-parity accuracy.
 #ifdef SR_SUBGROUP_ATOMS
     const uint total = subgroupAdd(exposed);
-    if (subgroupElect()) areas.values[output_index] = float(total);
+    if (subgroupElect()) {
+        exposed_out.values[output_index] = CERTIFIED && total >= UNCERTAIN_FLAG ? COUNT_UNCERTAIN : total;
+    }
 #else
     exposed_counts[lane] = exposed;
     barrier();
@@ -215,6 +294,9 @@ void main()
         if (lane < stride) exposed_counts[lane] += exposed_counts[lane + stride];
         barrier();
     }
-    if (lane == 0u) areas.values[output_index] = float(exposed_counts[0]);
+    if (lane == 0u) {
+        const uint total = exposed_counts[0];
+        exposed_out.values[output_index] = CERTIFIED && total >= UNCERTAIN_FLAG ? COUNT_UNCERTAIN : total;
+    }
 #endif
 }

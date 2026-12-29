@@ -99,6 +99,21 @@ Return shapes:
 | residue/selection requested | dict with `total`, optional `atom`, `residue`, `selection` |
 | `as_result=True` | `SasaResult` object |
 
+For a trajectory, pass many frames in one call, as an array of shape
+`(frames, atoms, 3)`, instead of calling `sasa()` once per frame. The GPU
+backends then compute many frames per launch, which for small systems is
+several times faster; the areas are the same bit for bit in FP64. A few
+hundred frames per call are enough. For one small structure at a time the CPU
+backend is usually the fastest choice.
+
+```python
+for start in range(0, len(trajectory), 500):
+    totals.append(sasa(trajectory[start:start + 500], radii))
+```
+
+The C equivalents are `fastsasa_context_calc_trajectory_soa()` and
+`fastsasa_context_calc_trajectory_soa_selection()`.
+
 ## `lee_richards()`
 
 ```python

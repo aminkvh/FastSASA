@@ -28,13 +28,18 @@ fastsasa trajectory \
 ```
 
 `--frames :` means process every frame. If `--batch-size` is omitted, FastSASA
-chooses a conservative size for the active backend and trajectory. CUDA can
-use multiple streams; Vulkan records one command buffer and performs one queue
-submission per batch. Neither backend loads the whole trajectory into VRAM.
+chooses a size for the active backend and trajectory. Within a batch, the GPU
+backends compute many small frames in one launch (up to 128 frames or about
+131,000 atoms) and keep several launches in flight, so a batch should hold
+several launches: hundreds of frames for a system of a thousand atoms.
+Neither backend loads the whole trajectory into VRAM.
 Use `--frames :N` when you want the first `N` frames for a quick benchmark or
 smoke test.
 
-Use an explicit batch size only for fixed benchmarking:
+FP64 results do not depend on the batch size, and neither do the exposed
+points counted in FP32 (its areas can differ in the last digits, below
+10⁻⁴ Å² per atom). Use an explicit one only for fixed
+benchmarking:
 
 ```sh
 --batch-size 16
@@ -58,7 +63,7 @@ Both GPU algorithms use FP64 by default; in FP64, Vulkan and CUDA results
 are bit-identical to the CPU reference. Add `--precision fp32` to opt into
 the faster single-precision kernels. See the
 [precision section of the CLI reference](cli.md) for the FP32 accuracy
-bounds and the `shaderFloat64` requirement for Vulkan FP64.
+bounds and for Vulkan devices without `shaderFloat64`.
 
 CPU reference run:
 

@@ -1,4 +1,5 @@
 #include "fastsasa.h"
+#include "test_env.h"
 #include "fastsasa_cpu.h"
 
 #include <math.h>

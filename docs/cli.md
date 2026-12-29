@@ -53,9 +53,15 @@ structure totals; on trajectory per-frame totals it is typically below 4e-5
 for whole-system sums and up to a few times 1e-4 for small selection sums
 (smaller sums leave less room for error cancellation across atoms).
 
-Vulkan FP64 requires the device feature `shaderFloat64`. On a Vulkan device
-without it, requesting FP64 fails with a clear error; either add
-`--precision fp32` or let `--backend auto` fall back to the CPU path.
+FP64 Shrake-Rupley runs on every Vulkan device. Where the device feature
+`shaderFloat64` is missing, FP32 shaders settle every point they can prove and
+the CPU recomputes the remaining atoms, so the areas are the same bit for bit
+(`FASTSASA_VK_SR_FP64=certified` selects this path on other devices too). FP64
+Lee-Richards needs `shaderFloat64`: without it `--backend vulkan` fails with a
+clear error and `--backend auto` uses the CPU path.
+
+On a machine with several GPUs, `FASTSASA_VK_DEVICE=<index>` selects the Vulkan
+device; an index out of range fails with a list of the available devices.
 
 On slower GPUs, such as integrated graphics, Vulkan Lee-Richards work is
 sent to the GPU in short pieces so the driver does not reset it. If the
@@ -79,10 +85,13 @@ points near a cap boundary go through the exact distance test, in the
 reference kernel's own arithmetic. Results are identical to the reference
 kernels bit for bit (FP64 on every backend; FP32 within its documented
 tolerance), and the kernels are checked against each other in the test
-suite, including systems 3,000 Å across. Point counts above 255, and small inputs where the reference
-kernels are faster, use the reference kernels (the GPU thresholds are
-2048 centres; Vulkan FP64 also times both kernels once per context and keeps
-the faster). To force one kernel:
+suite, including systems 3,000 Å across and atoms as little as 10⁻¹³ Å apart.
+Neighbours too close for a reliable cap direction always go through the exact
+test; the distance follows from the rounding of the coordinates and grows with
+the size of the system. Point counts above 1,024, and small inputs where the
+reference kernels are faster, use the reference kernels (the GPU thresholds are
+2048 centres, counted over all frames that share a launch; Vulkan also times
+both kernels on a context's first launches and keeps the faster). To force one kernel:
 `FASTSASA_CPU_KERNEL`, `FASTSASA_CUDA_SR_KERNEL`, `FASTSASA_VK_SR_KERNEL`
 set to `reference` or `mask`; `FASTSASA_MASK_MIN_CENTERS` (default 2048)
 moves the GPU crossover.

@@ -3,13 +3,13 @@
  * Mask-accelerated Shrake-Rupley: the Vulkan form of the CPU kernel in
  * fastsasa_cpu_mask.cc, sharing its direction table (binding 10). One
  * invocation owns one atom and a 64*W-bit visibility mask in registers
- * (uvec2 per 64 bits: no 64-bit integer support is assumed). Invocations
- * take atoms in cell-list order, so a subgroup's atoms share a
- * neighbourhood; every invocation walks the 5x5x5 cell block around its
- * subgroup leader's cell (uniform control flow, coalesced candidate
- * loads), keeping the candidates that overlap its own atom. Cap threshold
+ * (uvec2 per 64 bits: no 64-bit integer support is assumed). It walks the
+ * 3x3x3 cells around its own, clipped to its own frame's grid (a launch may
+ * hold many frames, see cell_count.comp); atoms are taken in cell-list
+ * order, so neighbouring invocations load neighbouring records. Cap threshold
  * and direction bin are single precision from box-local floats; the
- * table's pads cover that (a tested margin, see kDotPad in
+ * table's pads cover that down to a guard distance, below which every point
+ * of the neighbour is decided by the exact test (derivation at kDotPad in
  * fastsasa_cpu_mask.cc).
  * Certain points are cleared with ANDs; band points still visible are
  * parked and, after the scan, decided with the exact test of
@@ -17,14 +17,17 @@
  * order, so the exposed count is the CPU reference's bit for bit; FP32:
  * the float shadow test of the FP32 shader). The host applies the FP64
  * area formula to the count, as for the other SR shaders.
+ *
+ * CERTIFIED (FP32 build only) gives FP64 results without shaderFloat64: an
+ * exact test closer to its threshold than params.margin leaves the point
+ * uncertain, and an atom with an uncertain point that no neighbour buries
+ * for certain is returned as COUNT_UNCERTAIN for the host to recompute; see
+ * certified_margin() in fastsasa_vulkan.cc.
  */
 #ifdef FASTSASA_FP64
 #extension GL_ARB_gpu_shader_fp64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 #endif
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_vote : require
-#extension GL_KHR_shader_subgroup_ballot : require
 
 #ifndef SR_MASK_WORDS
 #define SR_MASK_WORDS 2
@@ -33,6 +36,13 @@
 #define SR_MASK_LOCAL 64
 
 layout(local_size_x = SR_MASK_LOCAL) in;
+
+#ifdef FASTSASA_FP64
+const bool CERTIFIED = false;
+#else
+layout(constant_id = 0) const bool CERTIFIED = false;
+#endif
+#define COUNT_UNCERTAIN 0xfffffffeu
 
 #ifdef FASTSASA_FP64
 layout(set = 0, binding = 0, std430) readonly buffer Atoms { dvec4 values[]; } atoms;
@@ -44,18 +54,20 @@ layout(set = 0, binding = 1, std430) readonly buffer SpherePoints { vec4 values[
 layout(set = 0, binding = 2, std430) readonly buffer CellOffsets { int values[]; } cell_offsets;
 layout(set = 0, binding = 3, std430) readonly buffer CellAtoms { int values[]; } cell_atoms;
 layout(set = 0, binding = 4, std430) readonly buffer Centers { uint values[]; } centers;
+layout(set = 0, binding = 5, std430) writeonly buffer ExposedCounts { uint values[]; } exposed_out;
 #ifdef FASTSASA_FP64
-layout(set = 0, binding = 5, std430) writeonly buffer Areas { double values[]; } areas;
+layout(set = 0, binding = 6, std430) readonly buffer FrameOrigins { dvec4 values[]; } frame_origins;
 #else
-layout(set = 0, binding = 5, std430) writeonly buffer Areas { float values[]; } areas;
+layout(set = 0, binding = 6, std430) readonly buffer FrameOrigins { vec4 values[]; } frame_origins;
 #endif
 /* box-local float shadow in cell order: xyz, expanded radius squared */
 layout(set = 0, binding = 8, std430) readonly buffer AtomsFSorted { vec4 values[]; } atoms_f_sorted;
 /* table parameters: resolution, threshold bins, then max_delta+pad as float */
-layout(set = 0, binding = 9, std430) readonly buffer MaskParams { uint resolution; uint tbins; float lim_pad; uint cell_order; } mask_params;
+layout(set = 0, binding = 9, std430) readonly buffer MaskParams { uint resolution; uint tbins; float lim_pad; uint cell_order; float dot_pad; } mask_params;
 /* entry[(bin * tbins + q) * 2 * words + w] as uvec2 (low, high) */
 layout(set = 0, binding = 10, std430) readonly buffer MaskTable { uvec2 values[]; } mask_table;
-/* per-invocation parking space: center * PENDING * words uvec2 + center * PENDING uint */
+/* parking space per invocation of the dispatch (large launches reuse it over
+ * several dispatches): PENDING * words uvec2 and PENDING uint each */
 layout(set = 0, binding = 11, std430) buffer MaskPending { uvec2 values[]; } pending_words;
 layout(set = 0, binding = 12, std430) buffer MaskPendingSlot { uint values[]; } pending_slot;
 
@@ -67,19 +79,15 @@ layout(push_constant) uniform Parameters {
     uint dim_x;
     uint dim_y;
     uint dim_z;
+    uint frame_atoms;
+    uint frame_centers;
 #ifdef FASTSASA_FP64
     double probe_radius;
     double cell_size;
-    double min_x;
-    double min_y;
-    double min_z;
     double margin;
 #else
     float probe_radius;
     float cell_size;
-    float min_x;
-    float min_y;
-    float min_z;
     float margin;
 #endif
 } params;
@@ -87,30 +95,77 @@ layout(push_constant) uniform Parameters {
 #ifdef FASTSASA_FP64
 #define Real double
 #define Vec3 dvec3
+#define NBR_XYZ nbr.xyz
 #else
 #define Real float
 #define Vec3 vec3
+#define NBR_XYZ shadow.xyz
 #endif
 
 uvec2 and_not(uvec2 a, uvec2 b) { return uvec2(a.x & ~b.x, a.y & ~b.y); }
 uvec2 and2(uvec2 a, uvec2 b) { return uvec2(a.x & b.x, a.y & b.y); }
 bool any2(uvec2 a) { return (a.x | a.y) != 0u; }
 
+uvec2 visible[SR_MASK_WORDS];
+uvec2 uncertain[SR_MASK_WORDS];           /* CERTIFIED: points some test could not settle */
+
+#define POINT_FREE 0
+#define POINT_BURIED 1
+#define POINT_UNCERTAIN 2
+
+#ifdef FASTSASA_FP64
+/* The CPU reference skips neighbours whose spheres do not overlap. A point in
+ * the direction of one that just touches could still round to "buried", so a
+ * burial counts only after the same check. */
+bool spheres_overlap(dvec3 a, double radius_a, dvec3 b, double radius_b)
+{
+    precise dvec3 delta = a - b;
+    precise double distance2 = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+    precise double reach = radius_a + radius_b;
+    precise double reach2 = reach * reach;
+    return distance2 < reach2;
+}
+
+#endif
 /* The exact test of sr_cell_list.comp for one point against one neighbour. */
-bool point_buried(Vec3 center, Real expanded_radius, uint p, Vec3 nbr, Real nbr_radius2,
-                  vec3 center_f, float radius_f, vec3 nbr_f, float nbr_radius2_f)
+int test_point(Vec3 center, Real expanded_radius, uint p, Vec3 nbr, Real nbr_radius2,
+               vec3 center_f, float radius_f, vec4 shadow)
 {
 #ifdef FASTSASA_FP64
     precise Vec3 point = center + sphere_points.values[p].xyz * expanded_radius;
     precise Vec3 delta = point - nbr;
     precise Real distance2 = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
-    return distance2 < nbr_radius2;
+    return distance2 < nbr_radius2 ? POINT_BURIED : POINT_FREE;
 #else
-    /* the FP32 shader tests on the shadow: point_f = point - min, dot < r2f */
-    const vec3 point_f = center_f + sphere_points.values[p].xyz * radius_f;
-    const vec3 delta_f = point_f - nbr_f;
-    return dot(delta_f, delta_f) < nbr_radius2_f;
+    precise vec3 point_f = center_f + sphere_points.values[p].xyz * radius_f;
+    precise vec3 delta_f = point_f - shadow.xyz;
+    precise float distance2_f = fma(delta_f.x, delta_f.x, fma(delta_f.y, delta_f.y, delta_f.z * delta_f.z));
+    if (CERTIFIED) {
+        precise float diff = distance2_f - shadow.w;
+        return diff < -params.margin ? POINT_BURIED : (diff <= params.margin ? POINT_UNCERTAIN : POINT_FREE);
+    }
+    return distance2_f < shadow.w ? POINT_BURIED : POINT_FREE;
 #endif
+}
+
+/* Decides the points of one mask word against one neighbour, exactly. */
+void settle(uint w, uvec2 points, Vec3 center, Real expanded_radius, Vec3 nbr, Real nbr_radius2,
+            vec3 center_f, float radius_f, vec4 shadow)
+{
+    for (uint hw = 0u; hw < 2u; ++hw) {
+        uint bits = hw == 0u ? points.x : points.y;
+        while (bits != 0u) {
+            const int bit = findLSB(bits);
+            bits &= bits - 1u;
+            const int result = test_point(center, expanded_radius, w * 64u + hw * 32u + uint(bit), nbr,
+                                          nbr_radius2, center_f, radius_f, shadow);
+            if (result == POINT_BURIED) {
+                if (hw == 0u) visible[w].x &= ~(1u << bit); else visible[w].y &= ~(1u << bit);
+            } else if (CERTIFIED && result == POINT_UNCERTAIN) {
+                if (hw == 0u) uncertain[w].x |= 1u << bit; else uncertain[w].y |= 1u << bit;
+            }
+        }
+    }
 }
 
 void main()
@@ -119,8 +174,16 @@ void main()
     if (output_index >= params.center_count) return;
     /* Over all atoms, take them in cell-list order so a subgroup's atoms
      * share a neighbourhood; with a centre selection, in the given order. */
-    const uint atom_index = mask_params.cell_order != 0u ? uint(cell_atoms.values[output_index])
-                                                          : centers.values[output_index];
+    uint atom_index;
+    uint frame;
+    if (mask_params.cell_order != 0u) {
+        atom_index = uint(cell_atoms.values[output_index]);
+        frame = atom_index / params.frame_atoms;
+    } else {
+        frame = output_index / params.frame_centers;
+        atom_index = frame * params.frame_atoms + centers.values[output_index - frame * params.frame_centers];
+    }
+    const Vec3 origin = frame_origins.values[frame].xyz;
     const uint W = uint(SR_MASK_WORDS);
     const uint n_points = params.point_count;
 
@@ -128,14 +191,14 @@ void main()
     const dvec4 atom = atoms.values[atom_index];
     const double expanded_radius = atom.w + params.probe_radius;
     const dvec3 center = atom.xyz;
-    const vec3 center_f = vec3(atom.xyz - dvec3(params.min_x, params.min_y, params.min_z));
+    const vec3 center_f = vec3(atom.xyz - origin);
     const float radius_f = float(expanded_radius);
     const double radius2 = expanded_radius * expanded_radius;
 #else
     const vec4 atom = atoms.values[atom_index];
     const float expanded_radius = atom.w + params.probe_radius;
     const vec3 center = atom.xyz;
-    const vec3 center_f = atom.xyz - vec3(params.min_x, params.min_y, params.min_z);
+    const vec3 center_f = atom.xyz - origin;
     const float radius_f = expanded_radius;
     const float radius2 = expanded_radius * expanded_radius;
 #endif
@@ -146,18 +209,26 @@ void main()
     const float lim_hi = 1.0 + mask_params.lim_pad;
     const float lim_lo = -1.0 - mask_params.lim_pad;
     const uint tbins = mask_params.tbins;
+    /* Bound on the box-local coordinates, the guard distance of
+     * fastsasa_cpu_mask_near_distance(), and the prefilter's slack: above
+     * the errors of a float neighbour distance and of the FP32 exact test
+     * together (3.5 and 7 units, see kDotPad). */
+    const float extent = float(params.cell_size) * float(max(params.dim_x, max(params.dim_y, params.dim_z)) + 1u);
+    const float unit = 5.9604645e-8 * extent;
+    const float near_d = (6.0 + 4.5 * float(params.cell_size) / radius_f) * unit / mask_params.dot_pad;
+    const float near_d2 = near_d * near_d;
+    const float reach_slack = 12.0 * unit;
 
-    const Vec3 relative = (center - Vec3(params.min_x, params.min_y, params.min_z)) / params.cell_size;
+    const Vec3 relative = (center - origin) / params.cell_size;
     const ivec3 my_cell = clamp(ivec3(floor(relative)), ivec3(0),
                                 ivec3(int(params.dim_x) - 1, int(params.dim_y) - 1, int(params.dim_z) - 1));
-    const ivec3 leader = subgroupBroadcastFirst(my_cell);
-    const bool near_leader = all(lessThanEqual(abs(my_cell - leader), ivec3(1)));
-    const bool all_near = subgroupAll(near_leader);
-    const int span = all_near ? 2 : 1;
-    const ivec3 block = all_near ? leader : my_cell;
+    const uint ix0 = uint(max(my_cell.x - 1, 0));
+    const uint ix1 = uint(min(my_cell.x + 1, int(params.dim_x) - 1));
 
-    uvec2 visible[SR_MASK_WORDS];
-    for (uint w = 0u; w < W; ++w) visible[w] = uvec2(0xffffffffu);
+    for (uint w = 0u; w < W; ++w) {
+        visible[w] = uvec2(0xffffffffu);
+        if (CERTIFIED) uncertain[w] = uvec2(0u);
+    }
     {
         const uint rest = n_points - 64u * (W - 1u);
         if (rest < 64u) {
@@ -165,36 +236,38 @@ void main()
                                           : uvec2((1u << rest) - 1u, 0u);
         }
     }
-    const uint pend_base = output_index * uint(SR_MASK_PENDING);
+    const uint pend_base = gl_GlobalInvocationID.x * uint(SR_MASK_PENDING);
     uint n_pending = 0u;
-    bool buried_all = false;
     bool any_visible = true;
 
-    for (int dz = -span; dz <= span && !buried_all; ++dz) {
-        const int iz = block.z + dz;
-        if (iz < 0 || iz >= int(params.dim_z)) continue;
-        for (int dy = -span; dy <= span && !buried_all; ++dy) {
-            const int iy = block.y + dy;
-            if (iy < 0 || iy >= int(params.dim_y)) continue;
-            const int ix0 = max(block.x - span, 0);
-            const int ix1 = min(block.x + span, int(params.dim_x) - 1);
-            const uint first = uint(cell_offsets.values[uint(ix0) + params.dim_x * (uint(iy) + params.dim_y * uint(iz))]);
-            const uint last = uint(cell_offsets.values[uint(ix1) + params.dim_x * (uint(iy) + params.dim_y * uint(iz)) + 1u]);
-            for (uint slot = first; slot < last && !buried_all; ++slot) {
+    for (int iz = max(my_cell.z - 1, 0); iz <= min(my_cell.z + 1, int(params.dim_z) - 1) && any_visible; ++iz) {
+        for (int iy = max(my_cell.y - 1, 0); iy <= min(my_cell.y + 1, int(params.dim_y) - 1) && any_visible; ++iy) {
+            const uint row = params.dim_x * (uint(iy) + params.dim_y * (uint(iz) + params.dim_z * frame));
+            const uint first = uint(cell_offsets.values[row + ix0]);
+            const uint last = uint(cell_offsets.values[row + ix1 + 1u]);
+            for (uint slot = first; slot < last && any_visible; ++slot) {
                 const int other = cell_atoms.values[slot];
-                if (uint(other) == atom_index || !any_visible) continue;
+                if (uint(other) == atom_index) continue;
                 const vec4 shadow = atoms_f_sorted.values[slot];
                 const vec3 v = shadow.xyz - center_f;
                 const float d2 = dot(v, v);
-                /* conservative overlap prefilter in float (rf + rjf)^2 with pad */
-                const float reach = radius_f + sqrt(shadow.w);
+                /* conservative overlap prefilter in float */
+                const float reach = radius_f + sqrt(shadow.w) + reach_slack;
                 if (!(d2 < reach * reach * 1.00001 + 1.0e-6)) continue;
+#ifdef FASTSASA_FP64
+                /* only spheres that touch to within the float error need the
+                 * FP64 check */
+                const float inner = reach - 2.0 * reach_slack;
+                if (!(inner > 0.0 && d2 < inner * inner * 0.99999) &&
+                    !spheres_overlap(center, expanded_radius, atoms.values[other].xyz,
+                                     atoms.values[other].w + params.probe_radius)) continue;
+#endif
                 bool amb_any = false;
                 bool any = false;
                 uvec2 amb[SR_MASK_WORDS];
-                if (d2 == 0.0) {
-                    /* coincident centre: no cap direction; every visible point
-                     * is ambiguous and is decided by the exact test (parked,
+                if (d2 <= near_d2) {
+                    /* (near-)coincident centre: no reliable cap direction; every
+                     * visible point is ambiguous and is decided by the exact test (parked,
                      * or inline when the list is full) */
                     for (uint w = 0u; w < W; ++w) {
                         amb[w] = visible[w];
@@ -205,7 +278,7 @@ void main()
                     const float inv_d = inversesqrt(d2);
                     const float t = ((radius2_f - shadow.w) + d2) * inv_two_r * inv_d;
                     if (t >= lim_hi) continue;
-                    if (t <= lim_lo) { buried_all = true; break; }
+                    if (t <= lim_lo) { any_visible = false; break; }
                     const float inv_l1 = 1.0 / (abs(v.x) + abs(v.y) + abs(v.z));
                     const vec3 p = v * inv_l1;
                     vec2 uv = p.z >= 0.0 ? p.xy : vec2((1.0 - abs(p.y)) * (p.x >= 0.0 ? 1.0 : -1.0),
@@ -234,35 +307,22 @@ void main()
                         const double nbr_radius = nbr.w + params.probe_radius;
                         precise double nbr_radius2 = nbr_radius * nbr_radius;
 #else
-                        const vec4 nbr = atoms.values[other];
-                        const float nbr_radius2 = 0.0;
+                        const float nbr_radius2 = shadow.w;
 #endif
                         for (uint w = 0u; w < W; ++w) {
-                            uvec2 a = amb[w];
-                            for (uint hw = 0u; hw < 2u; ++hw) {
-                                uint bits = hw == 0u ? a.x : a.y;
-                                while (bits != 0u) {
-                                    const int bit = findLSB(bits);
-                                    bits &= bits - 1u;
-                                    const uint pt = w * 64u + hw * 32u + uint(bit);
-                                    if (point_buried(center, expanded_radius, pt, nbr.xyz, nbr_radius2,
-                                                     center_f, radius_f, shadow.xyz, shadow.w)) {
-                                        if (hw == 0u) visible[w].x &= ~(1u << bit); else visible[w].y &= ~(1u << bit);
-                                    }
-                                }
-                            }
+                            settle(w, amb[w], center, expanded_radius, NBR_XYZ, nbr_radius2, center_f, radius_f, shadow);
                         }
                         any = false;
                         for (uint w = 0u; w < W; ++w) any = any || any2(visible[w]);
                     }
                 }
-                if (!any) any_visible = false;
+                any_visible = any;
             }
         }
     }
 
     uint exposed = 0u;
-    if (!buried_all && any_visible) {
+    if (any_visible) {
         for (uint qi = 0u; qi < n_pending; ++qi) {
             const uint slot = pending_slot.values[pend_base + qi];
             const int other = cell_atoms.values[slot];
@@ -272,33 +332,21 @@ void main()
             const double nbr_radius = nbr.w + params.probe_radius;
             precise double nbr_radius2 = nbr_radius * nbr_radius;
 #else
-            const vec4 nbr = atoms.values[other];
-            const float nbr_radius2 = 0.0;
+            const float nbr_radius2 = shadow.w;
 #endif
             for (uint w = 0u; w < W; ++w) {
-                const uvec2 a = and2(pending_words.values[(pend_base + qi) * W + w], visible[w]);
-                for (uint hw = 0u; hw < 2u; ++hw) {
-                    uint bits = hw == 0u ? a.x : a.y;
-                    while (bits != 0u) {
-                        const int bit = findLSB(bits);
-                        bits &= bits - 1u;
-                        const uint pt = w * 64u + hw * 32u + uint(bit);
-                        if (point_buried(center, expanded_radius, pt, nbr.xyz, nbr_radius2,
-                                         center_f, radius_f, shadow.xyz, shadow.w)) {
-                            if (hw == 0u) visible[w].x &= ~(1u << bit); else visible[w].y &= ~(1u << bit);
-                        }
-                    }
-                }
+                settle(w, and2(pending_words.values[(pend_base + qi) * W + w], visible[w]), center, expanded_radius,
+                       NBR_XYZ, nbr_radius2, center_f, radius_f, shadow);
             }
         }
-        for (uint w = 0u; w < W; ++w) exposed += uint(bitCount(visible[w].x)) + uint(bitCount(visible[w].y));
+        bool unsettled = false;
+        for (uint w = 0u; w < W; ++w) {
+            exposed += uint(bitCount(visible[w].x)) + uint(bitCount(visible[w].y));
+            if (CERTIFIED) unsettled = unsettled || any2(and2(visible[w], uncertain[w]));
+        }
+        if (unsettled) exposed = COUNT_UNCERTAIN;
     }
     /* In cell order the output slot for this atom is its own index (the
-     * host reads areas[center] with centers[center] == center). */
-    const uint out_slot = mask_params.cell_order != 0u ? atom_index : output_index;
-#ifdef FASTSASA_FP64
-    areas.values[out_slot] = double(exposed);
-#else
-    areas.values[out_slot] = float(exposed);
-#endif
+     * host reads count[center] with centers[center] == center). */
+    exposed_out.values[mask_params.cell_order != 0u ? atom_index : output_index] = exposed;
 }

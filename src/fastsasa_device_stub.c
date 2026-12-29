@@ -152,6 +152,39 @@ fastsasa_device_context_shrake_rupley_csr_batch(fastsasa_device_context *context
 }
 
 int
+fastsasa_device_merged_frames(int n_atoms, int n_centers, int n_points, int n_frames)
+{
+    (void)n_atoms;
+    (void)n_centers;
+    (void)n_points;
+    (void)n_frames;
+    return 0;
+}
+
+int
+fastsasa_device_context_merged_submit(fastsasa_device_context *context,
+                                      const fastsasa_device_sr_input *input,
+                                      int n_frames,
+                                      int fresh,
+                                      int *accepted)
+{
+    (void)context;
+    (void)input;
+    (void)n_frames;
+    (void)fresh;
+    (void)accepted;
+    return FASTSASA_NO_DEVICE;
+}
+
+int
+fastsasa_device_context_merged_wait(fastsasa_device_context *context, const double **areas)
+{
+    (void)context;
+    (void)areas;
+    return FASTSASA_NO_DEVICE;
+}
+
+int
 fastsasa_device_check_device(void)
 {
     return FASTSASA_NO_DEVICE;

@@ -48,6 +48,17 @@ int fastsasa_device_context_shrake_rupley_csr_batch(fastsasa_device_context *con
                                                   double *const *sasa_outputs,
                                                   int n_inputs);
 
+/* Many frames per launch (Shrake-Rupley, up to 1,024 points): frames per
+ * launch for a system (0: run frame by frame), queue one launch, wait for it.
+ * See the definitions in src/sr_cuda.cu. */
+int fastsasa_device_merged_frames(int n_atoms, int n_centers, int n_points, int n_frames);
+int fastsasa_device_context_merged_submit(fastsasa_device_context *context,
+                                          const fastsasa_device_sr_input *input,
+                                          int n_frames,
+                                          int fresh,
+                                          int *accepted);
+int fastsasa_device_context_merged_wait(fastsasa_device_context *context, const double **areas);
+
 int fastsasa_device_check_device(void);
 int fastsasa_device_constant_test_point_limit(void);
 int fastsasa_device_recommended_trajectory_batch_size(int n_atoms,

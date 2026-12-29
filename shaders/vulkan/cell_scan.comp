@@ -26,11 +26,10 @@ layout(push_constant) uniform Parameters {
     uint dim_x;
     uint dim_y;
     uint dim_z;
+    uint frame_atoms;
+    uint frame_centers;
     float probe_radius;
     float cell_size;
-    float min_x;
-    float min_y;
-    float min_z;
     float margin;
 } params;
 
@@ -39,7 +38,8 @@ shared int block_totals[SCAN_THREADS];
 void main()
 {
     const uint thread = gl_LocalInvocationID.x;
-    const uint cells = params.dim_x * params.dim_y * params.dim_z;
+    const uint cells = params.dim_x * params.dim_y * params.dim_z *
+                       (params.atom_count / params.frame_atoms);
     const uint block = (cells + SCAN_THREADS - 1u) / SCAN_THREADS;
     const uint begin = min(thread * block, cells);
     const uint end = min(begin + block, cells);

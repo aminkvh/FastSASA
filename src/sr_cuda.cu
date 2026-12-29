@@ -20,6 +20,7 @@ static const int FASTSASA_NEIGHBOR_CHUNK = 128;
 static const int FASTSASA_LR_ARC_CAPACITY = 64;
 
 #include "fastsasa_exact_math.h"
+#include "fastsasa_backend_internal.h"
 #include "fastsasa_cpu.h"
 
 /*
@@ -166,6 +167,28 @@ struct fastsasa_device_context {
     size_t mask_pending_capacity;
     int *d_mask_pending_slot;
     size_t mask_pending_slot_capacity;
+    /* Launches that run many frames at once (context_merged_*). The counts
+     * of the first counts_zero_cells cells are zero whenever the buffer is
+     * still counts_zero_ptr. */
+    const int *counts_zero_ptr;
+    int counts_zero_cells;
+    double *h_merged_coords;             /* page-locked: floats or doubles */
+    size_t h_merged_coords_capacity;
+    double *h_merged_origins;
+    size_t h_merged_origins_capacity;
+    double *h_merged_areas;
+    size_t h_merged_areas_capacity;
+    double *d_merged_coords;
+    size_t merged_coords_capacity;
+    double *d_merged_origins;
+    size_t merged_origins_capacity;
+    double *d_merged_radii;
+    size_t merged_radii_capacity;
+    double *d_merged_areas;
+    size_t merged_areas_capacity;
+    int *d_merged_centers;
+    size_t merged_centers_capacity;
+    int merged_tiled_frames;             /* frames the per-atom constants cover */
     int *d_lr_overflow;
     size_t lr_overflow_capacity;
 };
@@ -243,9 +266,18 @@ fastsasa_device_recommended_trajectory_batch_size(int n_atoms,
     if (selection_only && prop.multiProcessorCount >= 24) recommended *= 2;
     if (n_atoms < 5000 && prop.totalGlobalMem >= 8ull * 1024ull * 1024ull * 1024ull) recommended *= 2;
     if (free_bytes > 0 && free_bytes < 1024ull * 1024ull * 1024ull) recommended = recommended > 2 ? 2 : recommended;
+    if (recommended > 64) recommended = 64;
+    {
+        /* Six launches per batch keep three in flight most of the time; the
+         * caller holds two batches of double coordinates (512 MB at most). */
+        const int launch = fastsasa_device_merged_frames(n_atoms, n_atoms, n_points, INT_MAX);
+        const long long budget = (512ll << 20) / (2ll * 24ll * n_atoms);
+        long long merged = 6ll * launch;
+        if (merged > budget) merged = budget;
+        if (merged > recommended) recommended = (int)merged;
+    }
     if (n_frames > 0 && recommended > n_frames) recommended = n_frames;
     if (recommended < 1) recommended = 1;
-    if (recommended > 64) recommended = 64;
     return recommended;
 }
 
@@ -742,6 +774,8 @@ ensure_context_capacity(fastsasa_device_context *context,
                                     &context->radii2_capacity,
                                     radii_bytes);
     if (status != FASTSASA_SUCCESS) return status;
+    /* Growing drops the contents, whether or not the call then succeeds. */
+    if (test_point_bytes > context->test_points_capacity) context->reusable_test_points_n = -1;
     status = ensure_device_capacity((void **)&context->d_test_points,
                                     &context->test_points_capacity,
                                     test_point_bytes);
@@ -892,6 +926,8 @@ ensure_cell_capacity(fastsasa_device_context *context,
                                     &context->atom_cells_capacity,
                                     atom_cells_bytes);
     if (status != FASTSASA_SUCCESS) return status;
+    /* A new buffer may get the old one's address, but not its zeros. */
+    if (cell_count_bytes > context->cell_counts_capacity) context->counts_zero_ptr = NULL;
     status = ensure_device_capacity((void **)&context->d_cell_counts,
                                     &context->cell_counts_capacity,
                                     cell_count_bytes);
@@ -1385,6 +1421,14 @@ fastsasa_device_context_free(fastsasa_device_context *context)
     cudaFree(context->d_mask_table);
     cudaFree(context->d_mask_pending);
     cudaFree(context->d_mask_pending_slot);
+    cudaFreeHost(context->h_merged_coords);
+    cudaFreeHost(context->h_merged_origins);
+    cudaFreeHost(context->h_merged_areas);
+    cudaFree(context->d_merged_coords);
+    cudaFree(context->d_merged_origins);
+    cudaFree(context->d_merged_radii);
+    cudaFree(context->d_merged_areas);
+    cudaFree(context->d_merged_centers);
     free(context->mask_table_points);
     cudaFree(context->d_test_points);
     cudaFree(context->d_sasa);
@@ -2625,6 +2669,20 @@ cell_fill_kernel(int n_atoms,
     cell_atoms[slot] = atom;
 }
 
+/* The CPU reference skips neighbours whose spheres do not overlap. A point in
+ * the direction of one that just touches could still round to "buried", so
+ * the FP64 kernels accept a burial only after the same check. */
+__device__ __forceinline__ static bool
+spheres_overlap(const double *x, const double *y, const double *z, const double *radii, int atom, int other)
+{
+    const double dx = x[atom] - x[other];
+    const double dy = y[atom] - y[other];
+    const double dz = z[atom] - z[other];
+    const double reach = radii[atom] + radii[other];
+    return fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy, dy)), fastsasa_dmul(dz, dz)) <
+           fastsasa_dmul(reach, reach);
+}
+
 __global__ static void
 shrake_rupley_cell_kernel(int n_atoms,
                           int n_points,
@@ -2701,7 +2759,8 @@ shrake_rupley_cell_kernel(int n_atoms,
                         const double dz_atom = pz - z[other];
 
                         if (other == atom) continue;
-                        if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)), fastsasa_dmul(dz_atom, dz_atom)) < radii2[other]) {
+                        if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)), fastsasa_dmul(dz_atom, dz_atom)) < radii2[other] &&
+                            spheres_overlap(x, y, z, radii, atom, other)) {
                             buried = 1;
                             break;
                         }
@@ -2741,11 +2800,11 @@ shrake_rupley_cell_kernel(int n_atoms,
  * points are cleared with ANDs; band points still visible are parked and,
  * after the neighbour loop, decided with the exact FP64 test of
  * shrake_rupley_cell_kernel (fastsasa_dmul/fastsasa_dadd in the same
- * operation order). The result is therefore the reference's bit for bit
- * wherever the table pads cover the float neighbour vector (see kDotPad in
- * fastsasa_cpu_mask.cc).
- * A neighbour at the same centre has no cap direction: all its points go
- * through the exact test, which is what the reference's rounding decides.
+ * operation order). The result is therefore the reference's bit for bit:
+ * the table's pads cover the float neighbour vector down to a guard distance
+ * derived from its rounding (see kDotPad in fastsasa_cpu_mask.cc), and all
+ * points of a neighbour closer than that, down to the same centre, go
+ * through the exact test.
  *
  * Table entry layout (see fastsasa_cpu_mask_table_view): entry[(bin *
  * tbins + q) * 2 * W + w], blocked row then band row.
@@ -2757,6 +2816,8 @@ shrake_rupley_cell_kernel(int n_atoms,
  * scratch memory (32 * W * 8 B per atom). Measured on a 6x-density random
  * packing and at 255 points with no slowdown from overflow. */
 #define FASTSASA_MASK_PENDING 32
+/* Widest mask: 16 64-bit words, the CPU kernel's limit (fastsasa_cpu_mask.cc). */
+#define FASTSASA_CUDA_MASK_MAX_WORDS 16
 
 /* One boundary point decided exactly. FP64: shrake_rupley_cell_kernel's
  * expression. FP32: the float kernels' expression on the box-local shadows
@@ -2809,6 +2870,8 @@ shrake_rupley_cell_mask_kernel(int n_atoms,
                                int table_tbins,
                                double table_max_delta,
                                double table_dot_pad,
+                               double extent,          /* bounds the box-local coordinates */
+                               double max_radius,
                                int nx,
                                int ny,
                                int nz,
@@ -2846,6 +2909,12 @@ shrake_rupley_cell_mask_kernel(int n_atoms,
     /* the lim tests use the same pads, widened again for the float t */
     const float lim_hi = (float)(1.0 + table_max_delta + table_dot_pad);
     const float lim_lo = (float)(-1.0 - table_max_delta - table_dot_pad);
+    /* fastsasa_cpu_mask_near_distance(), and the prefilter's slack: twice
+     * the error of a float neighbour distance. */
+    const float unit = (float)(FASTSASA_FLOAT_UNIT * extent);
+    const float near_d = (6.0f + 18.0f * (float)max_radius * inv_two_ri_f) * unit / (float)table_dot_pad;
+    const float near_d2 = near_d * near_d;
+    const float reach_slack = 8.0f * unit;
     const int center_cell = __ldg(&atom_cells[atom]);
     const int cz = center_cell / (nx * ny);
     const int rem = center_cell - cz * nx * ny;
@@ -2870,50 +2939,45 @@ shrake_rupley_cell_mask_kernel(int n_atoms,
     const float yif = __ldg(&yf[atom]);
     const float zif = __ldg(&zf[atom]);
     const float rif = __ldg(&radii_f[atom]);
-    /* Warp-cooperative candidate scan. The warp's lanes hold atoms from the
-     * same or adjacent cells, so the union of their 3x3x3 stencils lies in
-     * the 5x5x5 block around the leader's cell. Every lane walks that block
-     * (uniform control flow, coalesced candidate loads); each lane keeps the
-     * candidates that overlap its own atom. Lanes whose own cell is not
-     * within one of the leader's fall back to their own 27-cell walk. */
-    const unsigned full_mask = 0xffffffffu;
-    const int leader_cx = __shfl_sync(full_mask, cx, 0);
-    const int leader_cy = __shfl_sync(full_mask, cy, 0);
-    const int leader_cz = __shfl_sync(full_mask, cz, 0);
-    const int near_leader = abs(cx - leader_cx) <= 1 && abs(cy - leader_cy) <= 1 && abs(cz - leader_cz) <= 1;
-    const int all_near = __all_sync(full_mask, near_leader);
-    const int span = all_near ? 2 : 1;
-    const int bcx = all_near ? leader_cx : cx;
-    const int bcy = all_near ? leader_cy : cy;
-    const int bcz = all_near ? leader_cz : cz;
-    for (int dz = -span; dz <= span && !buried_all; ++dz) {
-        const int iz = bcz + dz;
+    /* Each lane walks the 27 cells around its own atom. Lanes take atoms in
+     * cell order, so a warp's walks still largely coincide; walking the
+     * leader's 5x5x5 block in lockstep instead was slower on every device
+     * measured, and could reach into a neighbouring frame's grid when a
+     * launch holds several. */
+    for (int dz = -1; dz <= 1 && !buried_all; ++dz) {
+        const int iz = cz + dz;
         if (iz < 0 || iz >= nz) continue;
-        for (int dy = -span; dy <= span && !buried_all; ++dy) {
-            const int iy = bcy + dy;
+        for (int dy = -1; dy <= 1 && !buried_all; ++dy) {
+            const int iy = cy + dy;
             if (iy < 0 || iy >= ny) continue;
-            /* cells (bcx-span .. bcx+span, iy, iz) are contiguous in the list */
-            const int ix0 = max(bcx - span, 0);
-            const int ix1 = min(bcx + span, nx - 1);
+            /* cells (cx-1 .. cx+1, iy, iz) are contiguous in the list */
+            const int ix0 = max(cx - 1, 0);
+            const int ix1 = min(cx + 1, nx - 1);
             const int first = __ldg(&cell_offsets[ix0 + nx * (iy + ny * iz)]);
             const int last = __ldg(&cell_offsets[ix1 + nx * (iy + ny * iz) + 1]);
             for (int n = first; n < last && !buried_all; ++n) {
                 const int other = __ldg(&cell_atoms[n]);
                 if (other == atom || !any_visible) continue;
-                /* float prefilter on the box-local shadows: conservative with
-                 * a relative pad far above float rounding of these magnitudes */
+                /* float prefilter on the box-local shadows, conservative */
                 const float vx = __ldg(&xf[other]) - xif;
                 const float vy = __ldg(&yf[other]) - yif;
                 const float vz = __ldg(&zf[other]) - zif;
                 const float d2 = vx * vx + vy * vy + vz * vz;
-                const float reach = rif + __ldg(&radii_f[other]);
+                const float reach = rif + __ldg(&radii_f[other]) + reach_slack;
                 if (!(d2 < reach * reach * 1.00001f + 1.0e-6f)) continue;
+                if (!kFloat) {
+                    /* only spheres that touch to within the float error
+                     * need the FP64 check */
+                    const float inner = reach - 2.0f * reach_slack;
+                    if (!(inner > 0.0f && d2 < inner * inner * 0.99999f) &&
+                        !spheres_overlap(x, y, z, radii, atom, other)) continue;
+                }
                 const double rj2 = __ldg(&radii2[other]);
                 unsigned long long amb_any = 0ull;
                 unsigned long long any = 0ull;
                 unsigned long long amb[W];
-                if (d2 == 0.0f) {
-                    /* (near-)coincident centre in float: no cap direction;
+                if (d2 <= near_d2) {
+                    /* (near-)coincident centre: no reliable cap direction;
                      * every visible point is ambiguous and is decided by
                      * the exact test (parked, or inline when the list is full) */
 #pragma unroll
@@ -3143,7 +3207,8 @@ shrake_rupley_cell_hybrid_kernel(int n_atoms,
                             const double dz_atom = pz - z[other];
 
                             if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)),
-                                     fastsasa_dmul(dz_atom, dz_atom)) < radii2[other]) {
+                                     fastsasa_dmul(dz_atom, dz_atom)) < radii2[other] &&
+                                spheres_overlap(x, y, z, radii, atom, other)) {
                                 buried = 1;
                                 break;
                             }
@@ -3668,7 +3733,8 @@ shrake_rupley_cell_shared_kernel(int n_atoms,
                                 const double dz_atom = pz - shared_z[n];
 
                                 if (other == atom) continue;
-                                if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)), fastsasa_dmul(dz_atom, dz_atom)) < shared_radii2[n]) {
+                                if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)), fastsasa_dmul(dz_atom, dz_atom)) < shared_radii2[n] &&
+                                    spheres_overlap(x, y, z, radii, atom, other)) {
                                     buried = 1;
                                     break;
                                 }
@@ -3762,7 +3828,8 @@ shrake_rupley_cell_const_points_kernel(int n_atoms,
                         const double dz_atom = pz - z[other];
 
                         if (other == atom) continue;
-                        if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)), fastsasa_dmul(dz_atom, dz_atom)) < radii2[other]) {
+                        if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)), fastsasa_dmul(dz_atom, dz_atom)) < radii2[other] &&
+                            spheres_overlap(x, y, z, radii, atom, other)) {
                             buried = 1;
                             break;
                         }
@@ -3876,7 +3943,8 @@ shrake_rupley_cell_const_points_shared_kernel(int n_atoms,
                                 const double dz_atom = pz - shared_z[n];
 
                                 if (other == atom) continue;
-                                if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)), fastsasa_dmul(dz_atom, dz_atom)) < shared_radii2[n]) {
+                                if (fastsasa_dadd(fastsasa_dadd(fastsasa_dmul(dx, dx), fastsasa_dmul(dy_atom, dy_atom)), fastsasa_dmul(dz_atom, dz_atom)) < shared_radii2[n] &&
+                                    spheres_overlap(x, y, z, radii, atom, other)) {
                                     buried = 1;
                                     break;
                                 }
@@ -4050,6 +4118,62 @@ fastsasa_device_shrake_rupley_csr(const fastsasa_device_sr_input *input,
     return status;
 }
 
+/* Launches the mask kernel over the cell list and per-atom arrays the
+ * context holds; extent bounds the box-local coordinates. */
+static void
+launch_mask_kernel(fastsasa_device_context *context,
+                   int n_atoms, int n_points, int float_sr,
+                   double extent, double max_radius,
+                   int nx, int ny, int nz,
+                   const int *centers, int n_centers,
+                   const unsigned int *center_masks, unsigned int active_center_mask,
+                   double *sasa)
+{
+    const int threads = 128;
+    const int blocks = (n_centers + threads - 1) / threads;
+
+#define FASTSASA_LAUNCH_MASK_P(WW, FL) \
+    shrake_rupley_cell_mask_kernel<WW, FL><<<blocks, threads, 0, context->stream>>>( \
+        n_atoms, n_points, context->d_x, context->d_y, context->d_z, \
+        context->d_radii, context->d_radii2, context->d_test_points, \
+        context->d_xf, context->d_yf, context->d_zf, context->d_radii_f, \
+        context->d_radii2_f, context->d_test_points_f, \
+        context->d_mask_table, context->mask_table_res, context->mask_table_tbins, \
+        context->mask_table_max_delta, context->mask_table_dot_pad, extent, max_radius, nx, ny, nz, \
+        context->d_atom_cells, context->d_cell_offsets, context->d_cell_atoms, \
+        centers, n_centers, center_masks, active_center_mask, \
+        context->d_mask_pending, context->d_mask_pending_slot, sasa, NULL)
+#define FASTSASA_LAUNCH_MASK(WW) \
+    case WW: if (float_sr) FASTSASA_LAUNCH_MASK_P(WW, true); else FASTSASA_LAUNCH_MASK_P(WW, false); break
+    switch ((n_points + 63) / 64) {
+    FASTSASA_LAUNCH_MASK(1); FASTSASA_LAUNCH_MASK(2); FASTSASA_LAUNCH_MASK(3); FASTSASA_LAUNCH_MASK(4);
+    FASTSASA_LAUNCH_MASK(5); FASTSASA_LAUNCH_MASK(6); FASTSASA_LAUNCH_MASK(7); FASTSASA_LAUNCH_MASK(8);
+    FASTSASA_LAUNCH_MASK(9); FASTSASA_LAUNCH_MASK(10); FASTSASA_LAUNCH_MASK(11); FASTSASA_LAUNCH_MASK(12);
+    FASTSASA_LAUNCH_MASK(13); FASTSASA_LAUNCH_MASK(14); FASTSASA_LAUNCH_MASK(15); FASTSASA_LAUNCH_MASK(16);
+    default: break;
+    }
+#undef FASTSASA_LAUNCH_MASK
+#undef FASTSASA_LAUNCH_MASK_P
+}
+
+/* Table and parking space of the mask kernel, for n_centers centres. */
+static int
+ensure_mask_resources(fastsasa_device_context *context, int n_points, const double *test_points, size_t n_centers)
+{
+    const size_t words = (size_t)((n_points + 63) / 64);
+    int status = ensure_mask_table(context, n_points, test_points);
+
+    if (status == FASTSASA_SUCCESS) {
+        status = ensure_device_capacity((void **)&context->d_mask_pending, &context->mask_pending_capacity,
+                                        sizeof(unsigned long long) * n_centers * FASTSASA_MASK_PENDING * words);
+    }
+    if (status == FASTSASA_SUCCESS) {
+        status = ensure_device_capacity((void **)&context->d_mask_pending_slot, &context->mask_pending_slot_capacity,
+                                        sizeof(int) * n_centers * FASTSASA_MASK_PENDING);
+    }
+    return status;
+}
+
 static int
 context_shrake_rupley_cell_list_impl(fastsasa_device_context *context,
                                      const fastsasa_device_sr_input *input,
@@ -4103,7 +4227,7 @@ context_shrake_rupley_cell_list_impl(fastsasa_device_context *context,
     }
     if (max_radius <= 0.0) return FASTSASA_INVALID_ARGUMENT;
 
-    const double cell_size = 2.0 * max_radius;
+    const double cell_size = 2.0 * FASTSASA_CELL_PAD * max_radius;
     min_x -= cell_size;
     min_y -= cell_size;
     min_z -= cell_size;
@@ -4157,13 +4281,13 @@ context_shrake_rupley_cell_list_impl(fastsasa_device_context *context,
     const int sr_center_count = compact_active_centers
                                     ? input->n_active_centers
                                     : input->n_atoms;
-    /* Mask kernel: up to 255 points. One lane per centre, so it needs
+    /* Mask kernel: up to 1,024 points. One lane per centre, so it needs
      * enough centres in flight to hide its serial per-lane neighbour walk;
      * below ~2k centres the point-parallel reference kernel is faster
      * (measured crossover ~3k centres on an RTX 4060 Ti). */
     const char *mask_env = getenv("FASTSASA_CUDA_SR_KERNEL");
     const int mask_forced = mask_env != NULL && strcmp(mask_env, "mask") == 0;
-    int mask_sr = use_mask_sr() && input->n_points <= 255 &&
+    int mask_sr = use_mask_sr() && input->n_points <= 64 * FASTSASA_CUDA_MASK_MAX_WORDS &&
                   (mask_forced || sr_center_count >= mask_min_centers());
     /* Keep reusable points in context-owned global memory for stream isolation. */
     const int use_const_test_points = 0;
@@ -4218,18 +4342,7 @@ context_shrake_rupley_cell_list_impl(fastsasa_device_context *context,
     if (mask_sr) {
         /* The mask kernel is an accelerator: if its table or parking space
          * cannot be allocated, the reference kernel takes the launch. */
-        const int words = (input->n_points + 63) / 64;
-        status = ensure_mask_table(context, input->n_points, input->test_points);
-        if (status == FASTSASA_SUCCESS) {
-            status = ensure_device_capacity((void **)&context->d_mask_pending,
-                                            &context->mask_pending_capacity,
-                                            sizeof(unsigned long long) * (size_t)sr_center_count * FASTSASA_MASK_PENDING * (size_t)words);
-        }
-        if (status == FASTSASA_SUCCESS) {
-            status = ensure_device_capacity((void **)&context->d_mask_pending_slot,
-                                            &context->mask_pending_slot_capacity,
-                                            sizeof(int) * (size_t)sr_center_count * FASTSASA_MASK_PENDING);
-        }
+        status = ensure_mask_resources(context, input->n_points, input->test_points, (size_t)sr_center_count);
         if (status != FASTSASA_SUCCESS) {
             mask_sr = 0;
             status = FASTSASA_SUCCESS;
@@ -4399,6 +4512,7 @@ context_shrake_rupley_cell_list_impl(fastsasa_device_context *context,
         goto cuda_fail;
     }
 
+    context->counts_zero_ptr = NULL;
     if (cuda_status(cudaMemsetAsync(context->d_cell_counts, 0, cell_count_bytes, context->stream)) != FASTSASA_SUCCESS) goto cuda_fail;
     cell_count_kernel<<<prep_blocks, prep_threads, 0, context->stream>>>(
         input->n_atoms,
@@ -4477,32 +4591,13 @@ context_shrake_rupley_cell_list_impl(fastsasa_device_context *context,
     }
 
     if (mask_sr) {
-        const int mask_threads = 128;
-        const int mask_blocks = (sr_center_count + mask_threads - 1) / mask_threads;
-        const int W = (input->n_points + 63) / 64;
-#define FASTSASA_LAUNCH_MASK_P(WW, FL) \
-        shrake_rupley_cell_mask_kernel<WW, FL><<<mask_blocks, mask_threads, 0, context->stream>>>( \
-            input->n_atoms, input->n_points, context->d_x, context->d_y, context->d_z, \
-            context->d_radii, context->d_radii2, context->d_test_points, \
-            context->d_xf, context->d_yf, context->d_zf, context->d_radii_f, \
-            context->d_radii2_f, context->d_test_points_f, \
-            context->d_mask_table, context->mask_table_res, context->mask_table_tbins, \
-            context->mask_table_max_delta, context->mask_table_dot_pad, nx, ny, nz, \
-            context->d_atom_cells, context->d_cell_offsets, context->d_cell_atoms, \
-            compact_active_centers ? context->d_active_center_indices : NULL, sr_center_count, \
-            active_center ? context->d_selection_masks : NULL, \
-            active_center ? input->active_center_mask : 0u, \
-            context->d_mask_pending, context->d_mask_pending_slot, \
-            sasa != NULL || aggregate_host ? context->d_sasa : NULL, NULL)
-#define FASTSASA_LAUNCH_MASK(WW) do { if (float_sr) FASTSASA_LAUNCH_MASK_P(WW, true); else FASTSASA_LAUNCH_MASK_P(WW, false); } while (0)
-        switch (W) {
-        case 1: FASTSASA_LAUNCH_MASK(1); break;
-        case 2: FASTSASA_LAUNCH_MASK(2); break;
-        case 3: FASTSASA_LAUNCH_MASK(3); break;
-        default: FASTSASA_LAUNCH_MASK(4); break;
-        }
-#undef FASTSASA_LAUNCH_MASK
-#undef FASTSASA_LAUNCH_MASK_P
+        const int max_dim = nx > ny ? (nx > nz ? nx : nz) : (ny > nz ? ny : nz);
+        launch_mask_kernel(context, input->n_atoms, input->n_points, float_sr,
+                           cell_size * (double)(max_dim + 1), max_radius, nx, ny, nz,
+                           compact_active_centers ? context->d_active_center_indices : NULL, sr_center_count,
+                           active_center ? context->d_selection_masks : NULL,
+                           active_center ? input->active_center_mask : 0u,
+                           sasa != NULL || aggregate_host ? context->d_sasa : NULL);
     } else if (use_warp_atom_sr) {
         shrake_rupley_cell_float_warp_ordered_kernel<<<sr_blocks, sr_threads, 0, context->stream>>>(
             input->n_atoms,
@@ -4928,7 +5023,7 @@ fastsasa_device_context_lee_richards(fastsasa_device_context *context,
     }
     if (max_radius <= 0.0) return FASTSASA_INVALID_ARGUMENT;
 
-    cell_size = 2.0 * max_radius;
+    cell_size = 2.0 * FASTSASA_CELL_PAD * max_radius;
     min_x -= cell_size;
     min_y -= cell_size;
     min_z -= cell_size;
@@ -5010,6 +5105,7 @@ fastsasa_device_context_lee_richards(fastsasa_device_context *context,
         }
     }
 
+    context->counts_zero_ptr = NULL;
     if (cuda_status(cudaMemsetAsync(context->d_cell_counts, 0, cell_count_bytes, context->stream)) != FASTSASA_SUCCESS) goto cuda_fail;
     cell_count_kernel<<<prep_blocks, prep_threads, 0, context->stream>>>(
         input->n_atoms,
@@ -5250,4 +5346,420 @@ fastsasa_device_context_shrake_rupley_csr_batch(fastsasa_device_context *context
     }
 
     return FASTSASA_SUCCESS;
+}
+
+/*
+ * Many frames per launch. The frames of a launch become one system: atoms
+ * f * n .. f * n + n - 1 belong to frame f, every frame uses the same grid
+ * dimensions (the largest any of them needs) with its own origin, and the
+ * grids are stacked along z in one cell list. Each grid ends in an empty
+ * layer, so a 27-cell walk never meets another frame's atoms. One kernel per
+ * stage then serves all frames: a small system keeps the device as full as a
+ * large one instead of paying launch latency per frame. Every per-atom area
+ * is computed exactly as in a launch of its own.
+ */
+#define FASTSASA_MERGED_MAX_FRAMES 128
+#define FASTSASA_MERGED_CENTERS (128 * 1024)
+#define FASTSASA_MERGED_ATOMS (1024 * 1024)
+#define FASTSASA_MERGED_CELLS (4 * 1024 * 1024)
+#define FASTSASA_MERGED_SCRATCH_BYTES (96u * 1024u * 1024u)
+
+/* Coordinates (exact floats widened, or doubles), box-local shadows, cell
+ * index and cell counts, in one pass. */
+__global__ static void
+merged_prepare_kernel(int n, int frame_atoms,
+                      const float *__restrict__ coords_f, const double *__restrict__ coords_d,
+                      const double *__restrict__ origins, double cell_size,
+                      int nx, int ny, int nz,
+                      double *__restrict__ x, double *__restrict__ y, double *__restrict__ z,
+                      float *__restrict__ xf, float *__restrict__ yf, float *__restrict__ zf,
+                      int *__restrict__ atom_cells, int *__restrict__ cell_counts)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i >= n) return;
+    const int frame = i / frame_atoms;
+    const size_t at = 3u * (size_t)frame * (size_t)frame_atoms + (size_t)(i - frame * frame_atoms);
+    const double px = coords_f != NULL ? (double)coords_f[at] : coords_d[at];
+    const double py = coords_f != NULL ? (double)coords_f[at + frame_atoms] : coords_d[at + frame_atoms];
+    const double pz = coords_f != NULL ? (double)coords_f[at + 2 * (size_t)frame_atoms] : coords_d[at + 2 * (size_t)frame_atoms];
+    const double ox = origins[3 * frame];
+    const double oy = origins[3 * frame + 1];
+    const double oz = origins[3 * frame + 2];
+    const int cell = cell_index_from_xyz(px, py, pz, ox, oy, oz, cell_size, nx, ny, nz) + frame * (nx * ny * nz);
+
+    x[i] = px;
+    y[i] = py;
+    z[i] = pz;
+    xf[i] = (float)(px - ox);
+    yf[i] = (float)(py - oy);
+    zf[i] = (float)(pz - oz);
+    atom_cells[i] = cell;
+    atomicAdd(&cell_counts[cell], 1);
+}
+
+/* Fills each cell by counting it back down, which leaves the counts at zero
+ * for the next launch. The order within a cell does not affect results. */
+__global__ static void
+merged_fill_kernel(int n, const int *__restrict__ atom_cells, const int *__restrict__ cell_offsets,
+                   int *__restrict__ cell_counts, int *__restrict__ cell_atoms)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i >= n) return;
+    const int cell = atom_cells[i];
+    cell_atoms[cell_offsets[cell] + atomicSub(&cell_counts[cell], 1) - 1] = i;
+}
+
+/* The radii of one frame, repeated for every frame of a launch, with the
+ * derived values the mask kernel reads (as the one-frame path forms them). */
+__global__ static void
+merged_radii_kernel(int n, int frame_atoms, int float_sr, const double *__restrict__ source,
+                    double *__restrict__ radii, double *__restrict__ radii2,
+                    float *__restrict__ radii_f, float *__restrict__ radii2_f)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i >= n) return;
+    const double r = source[i % frame_atoms];
+    const float rf = (float)r;
+    radii[i] = r;
+    radii2[i] = r * r;
+    radii_f[i] = rf;
+    radii2_f[i] = float_sr ? rf * rf : (float)(r * r);
+}
+
+__global__ static void
+merged_centers_kernel(int n, int frame_centers, int frame_atoms, int *__restrict__ centers)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    /* the first frame's centres are in place already */
+    if (i >= frame_centers && i < n) centers[i] = centers[i % frame_centers] + (i / frame_centers) * frame_atoms;
+}
+
+__global__ static void
+merged_gather_kernel(int n, const int *__restrict__ centers, const double *__restrict__ sasa, double *__restrict__ areas)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i < n) areas[i] = sasa[centers[i]];
+}
+
+static int
+ensure_host_capacity(double **ptr, size_t *capacity, size_t bytes)
+{
+    if (*capacity >= bytes) return FASTSASA_SUCCESS;
+    cudaFreeHost(*ptr);
+    *ptr = NULL;
+    *capacity = 0;
+    if (cuda_status(cudaHostAlloc((void **)ptr, bytes, cudaHostAllocDefault)) != FASTSASA_SUCCESS) {
+        return FASTSASA_CUDA_ERROR;
+    }
+    *capacity = bytes;
+    return FASTSASA_SUCCESS;
+}
+
+/* Frames per launch for a system, or 0 when it should run frame by frame. */
+int
+fastsasa_device_merged_frames(int n_atoms, int n_centers, int n_points, int n_frames)
+{
+    const char *mask_env = getenv("FASTSASA_CUDA_SR_KERNEL");
+    const char *override_value = getenv("FASTSASA_GPU_LAUNCH_FRAMES");
+    const int forced = mask_env != NULL && strcmp(mask_env, "mask") == 0;
+    long long frames = FASTSASA_MERGED_MAX_FRAMES;
+
+    if (n_atoms <= 0 || n_centers <= 0 || n_points <= 0 || n_frames < 2 || !use_mask_sr() ||
+        n_points > 64 * FASTSASA_CUDA_MASK_MAX_WORDS) {
+        return 0;
+    }
+    if (override_value != NULL && override_value[0] != '\0') {
+        const int wanted = atoi(override_value);
+        if (wanted <= 0) return 0;
+        if (wanted < frames) frames = wanted;
+    } else {
+        const long long scratch = (long long)n_centers * FASTSASA_MASK_PENDING * (8ll * ((n_points + 63) / 64) + 4ll);
+        if (frames > FASTSASA_MERGED_CENTERS / n_centers) frames = FASTSASA_MERGED_CENTERS / n_centers;
+        if (frames > FASTSASA_MERGED_SCRATCH_BYTES / scratch) frames = FASTSASA_MERGED_SCRATCH_BYTES / scratch;
+    }
+    if (frames > FASTSASA_MERGED_ATOMS / n_atoms) frames = FASTSASA_MERGED_ATOMS / n_atoms;
+    if (frames < 1) frames = 1;
+    if (frames > n_frames) frames = n_frames;
+    /* too few centres in flight for the mask kernel to pay */
+    if (!forced && frames * n_centers < mask_min_centers()) return 0;
+    return (int)frames;
+}
+
+typedef struct {
+    const fastsasa_device_sr_input *input;
+    float *coords;
+    double *box;              /* per frame: min x, y, z, max x, y, z */
+    int *flags;               /* per frame: 1 not exact in float, 2 not finite */
+} merged_pack_job;
+
+/* One frame's coordinates as floats, with its bounding box. */
+static void
+merged_pack_frame(void *arg, int frame)
+{
+    const merged_pack_job *job = (const merged_pack_job *)arg;
+    const int n = job->input->n_atoms;
+    const size_t at = (size_t)frame * (size_t)n;
+    const double *axes[3] = {job->input->x + at, job->input->y + at, job->input->z + at};
+    int inexact = 0;
+    int infinite = 0;
+
+    for (int k = 0; k < 3; ++k) {
+        const double *v = axes[k];
+        float *out = job->coords + 3u * at + (size_t)k * (size_t)n;
+        double lo = v[0];
+        double hi = v[0];
+
+        for (int i = 0; i < n; ++i) {
+            const double value = v[i];
+            const float narrow = (float)value;
+            out[i] = narrow;
+            inexact |= (double)narrow != value;
+            infinite |= !(value - value == 0.0);
+            lo = value < lo ? value : lo;
+            hi = value > hi ? value : hi;
+        }
+        job->box[6 * frame + k] = lo;
+        job->box[6 * frame + 3 + k] = hi;
+    }
+    job->flags[frame] = (inexact ? 1 : 0) | (infinite ? 2 : 0);
+}
+
+typedef struct {
+    const fastsasa_device_sr_input *input;
+    double *coords;
+} merged_copy_job;
+
+static void
+merged_copy_frame(void *arg, int frame)
+{
+    const merged_copy_job *job = (const merged_copy_job *)arg;
+    const size_t n = (size_t)job->input->n_atoms;
+    const size_t at = (size_t)frame * n;
+
+    memcpy(job->coords + 3u * at, job->input->x + at, sizeof(double) * n);
+    memcpy(job->coords + 3u * at + n, job->input->y + at, sizeof(double) * n);
+    memcpy(job->coords + 3u * at + 2u * n, job->input->z + at, sizeof(double) * n);
+}
+
+/*
+ * Queues one launch over the first *accepted <= n_frames frames of input
+ * (x, y, z hold n_frames consecutive frames of n_atoms), which it has read
+ * completely on return. fresh marks the first launch of a trajectory call on
+ * this context: radii, test points and centres are taken from input and stay
+ * on the device for the launches that follow. The context must be idle;
+ * fastsasa_device_context_merged_wait() returns the areas.
+ */
+int
+fastsasa_device_context_merged_submit(fastsasa_device_context *context,
+                                      const fastsasa_device_sr_input *input,
+                                      int n_frames,
+                                      int fresh,
+                                      int *accepted)
+{
+    const int threads = 256;
+    const int n = input->n_atoms;
+    const int frame_centers = input->active_center_indices != NULL ? input->n_active_centers : n;
+    const int float_sr = input->force_double_precision > 0
+                             ? 0
+                             : (input->force_double_precision < 0 ? 1 : use_float_sr());
+    double box[6 * FASTSASA_MERGED_MAX_FRAMES];
+    int flags[FASTSASA_MERGED_MAX_FRAMES];
+    double max_radius = 0.0;
+    int dims[3] = {1, 1, 1};
+    int frames = 0;
+    int exact = 1;
+    int status;
+
+    *accepted = 0;
+    /* stage timings are only taken on the one-frame path */
+    if (context->profile_enabled) return FASTSASA_DEVICE_UNSUPPORTED;
+    if (n_frames <= 0 || n_frames > FASTSASA_MERGED_MAX_FRAMES || !input_has_soa_coords(input)) return FASTSASA_INVALID_ARGUMENT;
+    for (int i = 0; i < n; ++i) {
+        if (!(input->radii[i] > 0.0) || !isfinite(input->radii[i])) return FASTSASA_INVALID_ARGUMENT;
+        if (input->radii[i] > max_radius) max_radius = input->radii[i];
+    }
+    const double cell_size = 2.0 * FASTSASA_CELL_PAD * max_radius;
+
+    status = ensure_host_capacity(&context->h_merged_coords, &context->h_merged_coords_capacity,
+                                  sizeof(float) * 3u * (size_t)n * (size_t)n_frames);
+    if (status != FASTSASA_SUCCESS) return status;
+    status = ensure_host_capacity(&context->h_merged_origins, &context->h_merged_origins_capacity,
+                                  sizeof(double) * 3u * FASTSASA_MERGED_MAX_FRAMES);
+    if (status != FASTSASA_SUCCESS) return status;
+    merged_pack_job pack = {input, (float *)context->h_merged_coords, box, flags};
+    fastsasa_cpu_parallel_for(n_frames, merged_pack_frame, &pack);
+
+    /* Take frames while the shared grid stays affordable. One frame of
+     * padding around every box as in the one-frame path, and one more layer
+     * in z between frames. */
+    for (; frames < n_frames; ++frames) {
+        const double *b = box + 6 * frames;
+        int grown[3];
+        int n_cells;
+
+        if (flags[frames] & 2) return FASTSASA_INVALID_ARGUMENT;
+        for (int k = 0; k < 3; ++k) {
+            status = cell_grid_dimension((b[3 + k] + cell_size) - (b[k] - cell_size), cell_size, &grown[k]);
+            if (status != FASTSASA_SUCCESS) break;
+            if (k == 2) ++grown[k];
+            if (grown[k] < dims[k]) grown[k] = dims[k];
+        }
+        if (status == FASTSASA_SUCCESS) status = validate_dense_cell_grid(n, grown[0], grown[1], grown[2], &n_cells);
+        if (status != FASTSASA_SUCCESS || (frames > 0 && (long long)n_cells * (frames + 1) > FASTSASA_MERGED_CELLS)) {
+            if (frames == 0) return status;
+            break;
+        }
+        for (int k = 0; k < 3; ++k) {
+            dims[k] = grown[k];
+            context->h_merged_origins[3 * frames + k] = b[k] - cell_size;
+        }
+        exact &= (flags[frames] & 1) == 0;
+    }
+
+    const int nx = dims[0];
+    const int ny = dims[1];
+    const int nz = dims[2];
+    const int n_cells = nx * ny * nz * frames;
+    const int total = n * frames;
+    const int n_centers = frame_centers * frames;
+    const int blocks = (total + threads - 1) / threads;
+    const int max_dim = nx > ny ? (nx > nz ? nx : nz) : (ny > nz ? ny : nz);
+    const size_t doubles = sizeof(double) * (size_t)total;
+    const size_t coord_bytes = (exact ? sizeof(float) : sizeof(double)) * 3u * (size_t)total;
+    const size_t point_bytes = sizeof(double) * 3u * (size_t)input->n_points;
+
+    if (!exact) {
+        status = ensure_host_capacity(&context->h_merged_coords, &context->h_merged_coords_capacity, coord_bytes);
+        if (status != FASTSASA_SUCCESS) return status;
+        merged_copy_job copy = {input, context->h_merged_coords};
+        fastsasa_cpu_parallel_for(frames, merged_copy_frame, &copy);
+    }
+    status = ensure_host_capacity(&context->h_merged_areas, &context->h_merged_areas_capacity,
+                                  sizeof(double) * (size_t)n_centers);
+    if (status != FASTSASA_SUCCESS) return status;
+
+    if (fresh || frames > context->merged_tiled_frames) {
+        /* Also taken when the buffers must grow: that drops their contents. */
+        context->merged_tiled_frames = 0;
+        context->reusable_test_points_n = -1;
+        status = ensure_context_capacity(context, 0, doubles, point_bytes, 0, 0, doubles);
+        if (status == FASTSASA_SUCCESS) status = ensure_soa_capacity(context, doubles);
+        if (status == FASTSASA_SUCCESS) status = ensure_float_sr_capacity(context, doubles, point_bytes);
+        if (status == FASTSASA_SUCCESS) {
+            status = ensure_device_capacity((void **)&context->d_merged_radii, &context->merged_radii_capacity,
+                                            sizeof(double) * (size_t)n);
+        }
+        if (status == FASTSASA_SUCCESS && frame_centers != n) {
+            status = ensure_device_capacity((void **)&context->d_merged_centers, &context->merged_centers_capacity,
+                                            sizeof(int) * (size_t)n_centers);
+        }
+        if (status == FASTSASA_SUCCESS) {
+            status = ensure_mask_resources(context, input->n_points, input->test_points, (size_t)n_centers);
+        }
+        if (status != FASTSASA_SUCCESS) return status;
+        /* pageable sources: these copies have read them before returning */
+        if (cuda_status(cudaMemcpyAsync(context->d_merged_radii, input->radii, sizeof(double) * (size_t)n,
+                                        cudaMemcpyHostToDevice, context->stream)) != FASTSASA_SUCCESS ||
+            cuda_status(cudaMemcpyAsync(context->d_test_points, input->test_points, point_bytes,
+                                        cudaMemcpyHostToDevice, context->stream)) != FASTSASA_SUCCESS ||
+            (frame_centers != n &&
+             cuda_status(cudaMemcpyAsync(context->d_merged_centers, input->active_center_indices,
+                                         sizeof(int) * (size_t)frame_centers,
+                                         cudaMemcpyHostToDevice, context->stream)) != FASTSASA_SUCCESS)) {
+            return FASTSASA_CUDA_ERROR;
+        }
+        merged_radii_kernel<<<blocks, threads, 0, context->stream>>>(
+            total, n, float_sr, context->d_merged_radii,
+            context->d_radii, context->d_radii2, context->d_radii_f, context->d_radii2_f);
+        double_to_float_kernel<<<(3 * input->n_points + threads - 1) / threads, threads, 0, context->stream>>>(
+            3 * input->n_points, context->d_test_points, context->d_test_points_f);
+        if (frame_centers != n) {
+            merged_centers_kernel<<<(n_centers + threads - 1) / threads, threads, 0, context->stream>>>(
+                n_centers, frame_centers, n, context->d_merged_centers);
+        }
+        if (cuda_status(cudaGetLastError()) != FASTSASA_SUCCESS) return FASTSASA_CUDA_ERROR;
+        context->merged_tiled_frames = frames;
+    }
+    status = ensure_device_capacity((void **)&context->d_merged_coords, &context->merged_coords_capacity, coord_bytes);
+    if (status == FASTSASA_SUCCESS) {
+        status = ensure_device_capacity((void **)&context->d_merged_origins, &context->merged_origins_capacity,
+                                        sizeof(double) * 3u * FASTSASA_MERGED_MAX_FRAMES);
+    }
+    if (status == FASTSASA_SUCCESS && frame_centers != n) {
+        status = ensure_device_capacity((void **)&context->d_merged_areas, &context->merged_areas_capacity,
+                                        sizeof(double) * (size_t)n_centers);
+    }
+    if (status == FASTSASA_SUCCESS) {
+        const size_t counts_capacity = context->cell_counts_capacity;
+        status = ensure_cell_capacity(context, sizeof(int) * (size_t)total, sizeof(int) * (size_t)n_cells,
+                                      sizeof(int) * ((size_t)n_cells + 1u), sizeof(int) * (size_t)total);
+        if (context->cell_counts_capacity != counts_capacity) context->counts_zero_ptr = NULL;
+    }
+    if (status == FASTSASA_SUCCESS) status = ensure_cell_scan_storage(context, n_cells);
+    if (status != FASTSASA_SUCCESS) return status;
+
+    if ((context->counts_zero_ptr != context->d_cell_counts || context->counts_zero_cells < n_cells)) {
+        if (cuda_status(cudaMemsetAsync(context->d_cell_counts, 0, sizeof(int) * (size_t)n_cells, context->stream)) != FASTSASA_SUCCESS) {
+            return FASTSASA_CUDA_ERROR;
+        }
+        context->counts_zero_cells = n_cells;
+    }
+    context->counts_zero_ptr = NULL;   /* until the fill has emptied them again */
+    if (cuda_status(cudaMemcpyAsync(context->d_merged_coords, context->h_merged_coords, coord_bytes,
+                                    cudaMemcpyHostToDevice, context->stream)) != FASTSASA_SUCCESS ||
+        cuda_status(cudaMemcpyAsync(context->d_merged_origins, context->h_merged_origins, sizeof(double) * 3u * (size_t)frames,
+                                    cudaMemcpyHostToDevice, context->stream)) != FASTSASA_SUCCESS ||
+        cuda_status(cudaMemsetAsync(context->d_cell_offsets, 0, sizeof(int), context->stream)) != FASTSASA_SUCCESS) {
+        return FASTSASA_CUDA_ERROR;
+    }
+    merged_prepare_kernel<<<blocks, threads, 0, context->stream>>>(
+        total, n, exact ? (const float *)context->d_merged_coords : NULL, context->d_merged_coords,
+        context->d_merged_origins, cell_size, nx, ny, nz,
+        context->d_x, context->d_y, context->d_z, context->d_xf, context->d_yf, context->d_zf,
+        context->d_atom_cells, context->d_cell_counts);
+    if (cuda_status(cudaGetLastError()) != FASTSASA_SUCCESS) return FASTSASA_CUDA_ERROR;
+    if (cuda_status(cub::DeviceScan::InclusiveSum(context->d_cell_scan_storage, context->cell_scan_storage_capacity,
+                                                  context->d_cell_counts, context->d_cell_offsets + 1,
+                                                  n_cells, context->stream)) != FASTSASA_SUCCESS) {
+        return FASTSASA_CUDA_ERROR;
+    }
+    merged_fill_kernel<<<blocks, threads, 0, context->stream>>>(
+        total, context->d_atom_cells, context->d_cell_offsets, context->d_cell_counts, context->d_cell_atoms);
+    launch_mask_kernel(context, total, input->n_points, float_sr, cell_size * (double)(max_dim + 1), max_radius,
+                       nx, ny, nz * frames, frame_centers != n ? context->d_merged_centers : NULL, n_centers,
+                       NULL, 0u, context->d_sasa);
+    if (frame_centers != n) {
+        merged_gather_kernel<<<(n_centers + threads - 1) / threads, threads, 0, context->stream>>>(
+            n_centers, context->d_merged_centers, context->d_sasa, context->d_merged_areas);
+    }
+    if (cuda_status(cudaGetLastError()) != FASTSASA_SUCCESS ||
+        cuda_status(cudaMemcpyAsync(context->h_merged_areas,
+                                    frame_centers != n ? context->d_merged_areas : context->d_sasa,
+                                    sizeof(double) * (size_t)n_centers, cudaMemcpyDeviceToHost,
+                                    context->stream)) != FASTSASA_SUCCESS) {
+        return FASTSASA_CUDA_ERROR;
+    }
+    context->counts_zero_ptr = context->d_cell_counts;
+    /* Hand the work to the device now; Windows drivers hold launches back
+     * until something asks about the stream. */
+    (void)cudaStreamQuery(context->stream);
+    *accepted = frames;
+    return FASTSASA_SUCCESS;
+}
+
+/* Waits for the queued launch. areas[f * m + k] is the area of centre k (of
+ * m per frame) in frame f, valid until the next submission. */
+int
+fastsasa_device_context_merged_wait(fastsasa_device_context *context, const double **areas)
+{
+    const int status = cuda_status(cudaStreamSynchronize(context->stream));
+
+    if (status != FASTSASA_SUCCESS) context->counts_zero_ptr = NULL;
+    *areas = context->h_merged_areas;
+    return status;
 }

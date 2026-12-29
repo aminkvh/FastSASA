@@ -22,7 +22,13 @@ const char *fastsasa_vk_device_name(const fastsasa_vk_context *context);
 const char *fastsasa_vk_last_error(const fastsasa_vk_context *context);
 uint32_t fastsasa_vk_subgroup_size(const fastsasa_vk_context *context);
 uint32_t fastsasa_vk_sr_workgroup_size(const fastsasa_vk_context *context);
+/* FP64 shaders (shaderFloat64): needed for FP64 Lee-Richards and for the
+ * exposed-point export. */
 int fastsasa_vk_supports_fp64(const fastsasa_vk_context *context);
+/* FP64 Shrake-Rupley results, which every device can give: without
+ * shaderFloat64, FP32 shaders settle the points they can prove and the host
+ * recomputes the remaining atoms, bit-identical to the CPU backend. */
+int fastsasa_vk_supports_fp64_sr(const fastsasa_vk_context *context);
 
 /*
  * Calculate Shrake-Rupley SASA for every atom. Coordinates and sphere points

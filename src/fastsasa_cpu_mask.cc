@@ -67,26 +67,46 @@ static inline int fastsasa_popcount64(std::uint64_t v) { return __builtin_popcou
 
 namespace {
 
-constexpr int kMaxWords = 4;                 /* up to 256 test points */
-constexpr int kMaxPoints = 255;              /* largest supported point count */
+#ifndef FASTSASA_MASK_MAX_WORDS
+#define FASTSASA_MASK_MAX_WORDS 16
+#endif
+constexpr int kMaxWords = FASTSASA_MASK_MAX_WORDS;   /* 64 test points per word */
+constexpr int kMaxPoints = 64 * kMaxWords;           /* largest supported point count */
 constexpr int kUnsupported = -100;
 #ifndef FASTSASA_MASK_TBINS
 #define FASTSASA_MASK_TBINS 64
 #endif
 constexpr int kThresholdBins = FASTSASA_MASK_TBINS; /* t in [-1, 1] -> table index */
 constexpr double kPi = 3.141592653589793238462643383279502884;
-/* Absolute pads on the classification margins. They are sized for the cap
- * threshold t and the direction being computed in single precision (the
- * GPU kernels do that; t carries ~4e-6 absolute error for |t| <= 1 and a
- * unit direction ~2e-7 of chord), so one table serves every backend. Both
- * are far below the geometric margin (delta >= ~0.02 at resolution 64) and
- * far above double rounding, so the CPU pays a negligible price. The GPU
- * kernels form the neighbour vector from box-local float coordinates, whose
- * rounding grows with the box rather than with the distance, so for them
- * the pads are a tested margin, not a bound (bit identity checked on
- * systems 3,000 A across; forming the vector in double instead cost 1.3-2.5x
- * on CUDA FP64). */
-constexpr double kDotPad = 2.0e-5;
+/* Absolute pads on the classification margins, and the distance below which
+ * they do not suffice.
+ *
+ * A point is settled by the table when s.u - t clears the bin's angular
+ * radius plus kDotPad, so the table is safe as long as the total error of
+ * s.u - t, relative to the arithmetic that defines the result, stays below
+ * kDotPad. That error comes from single-precision coordinates in two places:
+ * the GPU kernels form the neighbour vector v from box-local floats, and the
+ * FP32 kernels' exact test itself runs on them. With u = 2^-24, coordinates
+ * up to m (m >= every sphere diameter), and rho = R_j / R_i:
+ *   - v is off by at most e = 3.5 u m, which moves the direction by e / d and
+ *     the threshold by rho e / d (|dt/dd| = (rho / d) |cos| by the law of
+ *     cosines); evaluating t in float adds at most 2 u m / d;
+ *   - the FP32 test places the point and forms its offset from c_j with an
+ *     error of at most 7 u m, shifting the boundary by 7 rho u m / d, and
+ *     squaring and rounding the radii adds at most 2 rho u m / d.
+ * Both sums are below (6 + 9 rho) u m / d. The error thus grows with the box
+ * and with 1 / d, so no fixed pad covers near-coincident atoms: neighbours
+ * closer than fastsasa_cpu_mask_near_distance() = (6 + 9 rho) u m / kDotPad
+ * skip the table and have every point decided by the exact test, like
+ * coincident ones. kDotPad is small against the bins' own radius (max_delta
+ * ~0.04 at resolution 64), so it costs next to nothing, and large enough to
+ * keep the guard distance far below bond lengths (~0.03 A in a 100 A box,
+ * <1 A in a 3,000 A one). The FP64 CPU kernel obeys the same bound with
+ * u = 2^-53 and m the absolute coordinates, on which its test runs:
+ * ~1e-10 A at 300 A.
+ * Test points of length 1 + e shift the boundary by a further R_i e / d,
+ * which 2 R_i |e| / kDotPad of extra guard distance absorbs. */
+constexpr double kDotPad = 4.0e-3;
 constexpr double kDirPad = 2.0e-6;
 
 /* Octahedral direction encoding (unit vector -> (u, v) in [-1, 1]^2). */
@@ -175,6 +195,7 @@ struct MaskTable {
      * workers take the first-touch page faults in parallel. */
     std::unique_ptr<std::uint64_t[]> entry;
     std::size_t entry_count = 0;
+    double length_error = 0.0;            /* largest | |s| - 1 | over the points */
 
     static int resolution_from_env()
     {
@@ -200,6 +221,11 @@ struct MaskTable {
         resolution = res;
         n_bins = res * res;
         points.assign(test_points, test_points + 3 * n);
+        length_error = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double *const s = test_points + 3 * i;
+            length_error = std::max(length_error, std::fabs(std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]) - 1.0));
+        }
         delta.assign(static_cast<size_t>(n_bins), 0.0);
         entry_count = static_cast<size_t>(n_bins) * static_cast<size_t>(kThresholdBins) * 2u * static_cast<size_t>(words);
         entry.reset(new std::uint64_t[entry_count]);
@@ -523,13 +549,14 @@ struct Grid {
 
 /* A neighbour at the same centre (d = 0) has no cap direction, and the
  * reference's per-point distance test |R_i s|^2 < R_j^2 is decided by
- * rounding when R_i == R_j. Every point is therefore treated as ambiguous
+ * rounding when R_i == R_j; in FP32 the same holds for any neighbour within
+ * the rounding of the box-local coordinates (see kDotPad). Every point is therefore treated as ambiguous
  * and handed to the exact pass, which reproduces the reference bit for bit. */
 template <int W>
 static FASTSASA_ALWAYS_INLINE void park_all_points(std::uint64_t (&visible)[W], int b,
                                    std::uint64_t *FASTSASA_RESTRICT pending, int *FASTSASA_RESTRICT pending_cap, int &n_pending)
 {
-    std::uint64_t *dst = pending + static_cast<size_t>(n_pending) * kMaxWords;
+    std::uint64_t *dst = pending + static_cast<size_t>(n_pending) * W;
     std::uint64_t any = 0;
     for (int w = 0; w < W; ++w) { dst[w] = visible[w]; any |= visible[w]; }
     if (any) { pending_cap[n_pending] = b; ++n_pending; }
@@ -541,6 +568,7 @@ struct Stats {
 
 struct WorkerArgs {
     const Grid &grid;
+    double max_radius;
     const MaskTable &lut;
     const double *test_points;
     const float *test_points_f;      /* FP32 mode only */
@@ -602,7 +630,7 @@ static FASTSASA_ALWAYS_INLINE bool apply_cap(const MaskTable &lut, std::uint64_t
         any |= vis;
     }
     if (amb_any) {
-        std::uint64_t *dst = pending + static_cast<size_t>(n_pending) * kMaxWords;
+        std::uint64_t *dst = pending + static_cast<size_t>(n_pending) * W;
         for (int w = 0; w < W; ++w) dst[w] = amb[w];
         pending_cap[n_pending] = b;
         ++n_pending;
@@ -682,9 +710,16 @@ static FASTSASA_ALWAYS_INLINE void worker_body(const WorkerArgs &A, int tid)
         const float *const FASTSASA_RESTRICT gfr = fp32 ? grid.fr.data() : nullptr;
         const float *const FASTSASA_RESTRICT gfr2 = fp32 ? grid.fr2.data() : nullptr;
         const float *const FASTSASA_RESTRICT test_points_f = A.test_points_f;
+        /* Bound on the box-local coordinates of the FP32 shadow. */
+        const double extent = (std::max({grid.dims[0], grid.dims[1], grid.dims[2]}) + 1) / grid.inv_cell;
+        /* Coordinate bound for the guard distance, scaled for FP64 from the
+         * single-precision unit the formula assumes to 2^-53. */
+        const double guard_extent = fp32 ? extent
+            : (std::max({std::fabs(grid.origin[0]), std::fabs(grid.origin[1]), std::fabs(grid.origin[2])}) +
+               extent + A.max_radius) * (1.0 / 536870912.0);
         alignas(64) int bidx[kMaxPoints];
         int pending_cap_storage_size = 1024;
-        std::vector<std::uint64_t> pending_storage(static_cast<size_t>(kMaxWords) * 1024u);
+        std::vector<std::uint64_t> pending_storage(static_cast<size_t>(W) * 1024u);
         std::vector<int> pending_cap_storage(1024u);
         std::uint64_t *pending = pending_storage.data();
         int *pending_cap = pending_cap_storage.data();
@@ -708,6 +743,9 @@ static FASTSASA_ALWAYS_INLINE void worker_body(const WorkerArgs &A, int tid)
             const float yif = fp32 ? gfy[slot] : 0.0f;
             const float zif = fp32 ? gfz[slot] : 0.0f;
             const float rif = fp32 ? gfr[slot] : 0.0f;
+            const double near_d = fastsasa_cpu_mask_near_distance(guard_extent, ri, A.max_radius, kDotPad) +
+                                  2.0 * ri * lut.length_error / kDotPad;
+            const double near_d2 = near_d * near_d;
             ++st.atoms;
 
             /* Growth for pathological densities: a stencil can hold at most
@@ -723,7 +761,7 @@ static FASTSASA_ALWAYS_INLINE void worker_body(const WorkerArgs &A, int tid)
                 if (upper + 1 > pending_cap_storage_size) {
                     pending_cap_storage_size = 2 * (upper + 1);
                     pending_cap_storage.resize(static_cast<size_t>(pending_cap_storage_size));
-                    pending_storage.resize(static_cast<size_t>(pending_cap_storage_size) * kMaxWords);
+                    pending_storage.resize(static_cast<size_t>(pending_cap_storage_size) * W);
                     pending = pending_storage.data();
                     pending_cap = pending_cap_storage.data();
                 }
@@ -822,14 +860,10 @@ static FASTSASA_ALWAYS_INLINE void worker_body(const WorkerArgs &A, int tid)
                         while (mm) {
                             const int l = fastsasa_ctz32(mm);
                             mm &= mm - 1;
-                            const bool coincident = fp32
-                                ? (xif == gfx[b + l] && yif == gfy[b + l] && zif == gfz[b + l])
-                                : (zero_d[l] != 0);
-                            if (coincident) { park_all_points<W>(visible, b + l, pending, pending_cap, n_pending); ++st.neighbours; continue; }
-                            if (zero_d[l]) {
-                                /* double centres coincide but float do not (cannot
-                                 * happen: equal doubles cast to equal floats) */
-                                park_all_points<W>(visible, b + l, pending, pending_cap, n_pending); ++st.neighbours; continue;
+                            if (zero_d[l] || d2[l] < near_d2) {
+                                park_all_points<W>(visible, b + l, pending, pending_cap, n_pending);
+                                ++st.neighbours;
+                                continue;
                             }
                             const double tl = t[l];
                             if (tl >= lim_hi) continue;
@@ -857,7 +891,7 @@ static FASTSASA_ALWAYS_INLINE void worker_body(const WorkerArgs &A, int tid)
                                 any |= vis;
                             }
                             if (amb_any) {
-                                std::uint64_t *dst = pending + static_cast<size_t>(n_pending) * kMaxWords;
+                                std::uint64_t *dst = pending + static_cast<size_t>(n_pending) * W;
                                 for (int w = 0; w < W; ++w) dst[w] = amb[w];
                                 pending_cap[n_pending] = slots[q];
                                 ++n_pending;
@@ -884,8 +918,7 @@ static FASTSASA_ALWAYS_INLINE void worker_body(const WorkerArgs &A, int tid)
                         if (!(dxf * dxf + dyf * dyf + dzf * dzf < md * md)) continue;
                     }
                     double t, su, sv;
-                    const bool coincident = fp32 ? (xif == gfx[b] && yif == gfy[b] && zif == gfz[b]) : (d2 == 0.0);
-                    if (coincident || d2 == 0.0) { park_all_points<W>(visible, b, pending, pending_cap, n_pending); ++st.neighbours; continue; }
+                    if (d2 == 0.0 || d2 < near_d2) { park_all_points<W>(visible, b, pending, pending_cap, n_pending); ++st.neighbours; continue; }
                     geometry_one(vx, vy, vz, d2, gsr2[b], ri2, inv_two_ri, res_half, t, su, sv);
                     go = apply_cap<W>(lut, visible, b, t, su, sv, lim_lo, lim_hi, res_max,
                                       pending, pending_cap, n_pending, fully_buried, st);
@@ -898,7 +931,7 @@ static FASTSASA_ALWAYS_INLINE void worker_body(const WorkerArgs &A, int tid)
             } else {
                 /* Exact pass for parked bits that are still visible. */
                 for (int q = 0; q < n_pending; ++q) {
-                    const std::uint64_t *amb = pending + static_cast<size_t>(q) * kMaxWords;
+                    const std::uint64_t *amb = pending + static_cast<size_t>(q) * W;
                     int n_amb = 0;
                     for (int w = 0; w < W; ++w) {
                         std::uint64_t a = amb[w] & visible[w];
@@ -991,7 +1024,7 @@ struct Cap {
  *                                  kernel saves, times the thread count the
  *                                  reference would have used), or
  *                                  immediately if the table already exists.
- * Point counts above 255 are always the reference kernel. */
+ * Point counts above 1,024 are always the reference kernel. */
 extern "C" int
 fastsasa_cpu_mask_policy(int n_atoms, int n_points, const double *test_points, int n_threads)
 {
@@ -1053,12 +1086,14 @@ mask_kernel(int n_atoms, int n_points, const double *x, const double *y, const d
     const int words = lut.words;
 
     /* Cell edge = max radius, stencil 2: covers reach 2 * max_radius with a
-     * 5x5x5 block, 42% less volume than 3x3x3 cells of twice the edge. */
+     * 5x5x5 block, 42% less volume than 3x3x3 cells of twice the edge. The
+     * edge is padded so that rounding can neither put an overlapping pair
+     * three cells apart nor push the stencil to 3. */
     std::unique_ptr<Grid> own;
     if (t_workspace == nullptr) own.reset(new Grid());
     Grid &grid = t_workspace != nullptr ? *t_workspace : *own;
     const int build_threads = n_threads > 0 ? n_threads : fastsasa_cpu_default_threads();
-    if (!grid.build(n_atoms, x, y, z, expanded_radii, 2.0 * max_radius, max_radius, fp32, build_threads)) return kUnsupported;
+    if (!grid.build(n_atoms, x, y, z, expanded_radii, 2.0 * max_radius, max_radius * FASTSASA_CELL_PAD, fp32, build_threads)) return kUnsupported;
     /* Selected centres in slot order, so a worker's atoms stay spatially
      * local exactly as in the full calculation. */
     std::vector<int> slots;
@@ -1106,16 +1141,19 @@ mask_kernel(int n_atoms, int n_points, const double *x, const double *y, const d
      * spatially and cache local). The worker is instantiated per mask width
      * so the visibility mask is a fixed-size register array. */
     std::atomic<int> next{0};
-    WorkerArgs args{grid, lut, test_points, fp32 ? points_f.data() : nullptr, fp32,
+    WorkerArgs args{grid, max_radius, lut, test_points, fp32 ? points_f.data() : nullptr, fp32,
                     centers != nullptr ? slots.data() : nullptr, sasa, stats.data(), &worker_status, &candidates,
                     &next, n_work, fastsasa_cpu::WorkerPool::chunk_size(count, n_work)};
 
     fastsasa_cpu::WorkerPool::run(count, [&](int tid) {
         switch (words) {
-        case 1: worker_impl<1>(args, tid); break;
-        case 2: worker_impl<2>(args, tid); break;
-        case 3: worker_impl<3>(args, tid); break;
-        default: worker_impl<4>(args, tid); break;
+#define FASTSASA_MASK_CASE(n) case n: if (n <= kMaxWords) worker_impl<(n <= kMaxWords ? n : 1)>(args, tid); break;
+        FASTSASA_MASK_CASE(1) FASTSASA_MASK_CASE(2) FASTSASA_MASK_CASE(3) FASTSASA_MASK_CASE(4)
+        FASTSASA_MASK_CASE(5) FASTSASA_MASK_CASE(6) FASTSASA_MASK_CASE(7) FASTSASA_MASK_CASE(8)
+        FASTSASA_MASK_CASE(9) FASTSASA_MASK_CASE(10) FASTSASA_MASK_CASE(11) FASTSASA_MASK_CASE(12)
+        FASTSASA_MASK_CASE(13) FASTSASA_MASK_CASE(14) FASTSASA_MASK_CASE(15) FASTSASA_MASK_CASE(16)
+#undef FASTSASA_MASK_CASE
+        default: break;
         }
     });
     if (want_stats) {

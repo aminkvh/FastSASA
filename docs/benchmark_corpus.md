@@ -97,6 +97,15 @@ Use `--include-nondefault` for the larger optional structures. Run
 `python3 tools/fastsasa_benchmark.py MODE --help` for the complete options for
 `standard`, `suite`, or `corpus`.
 
+## Comparing Two Builds
+
+Clock speeds drift with temperature and power, on laptops by tens of percent,
+so do not time one build completely and then the other. Alternate them: run
+old, new, new, old, and so on, in one session on an otherwise idle machine;
+discard the first calls of each, which build tables and buffers; compare
+medians, and repeat a case whose difference is close to the spread between
+runs. Check that both builds return the same areas in the same run.
+
 ## Precision Reports
 
 After collecting several structure or trajectory CSVs:

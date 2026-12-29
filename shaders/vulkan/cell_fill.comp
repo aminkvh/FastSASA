@@ -1,19 +1,28 @@
 #version 450
 
 // Pass 3 of the contiguous cell list: place each atom index into its cell's
-// range. The per-cell count doubles as a cursor that is decremented to zero.
+// range, together with the atom's single-precision record (box-local xyz,
+// expanded radius squared), so a cell's neighbour records are one contiguous,
+// coalesced range for the SR shaders. The per-cell count doubles as a cursor
+// and ends at zero, which is how the next launch needs it. The FP64 build
+// forms the record in double and rounds it once; the FP32 build takes the
+// squared radius from the host, which squares it in double.
 
 #ifdef FASTSASA_FP64
 #extension GL_ARB_gpu_shader_fp64 : require
-#define float double
-#define vec3 dvec3
-#define vec4 dvec4
+#define REAL double
+#define REAL3 dvec3
+#define REAL4 dvec4
+#else
+#define REAL float
+#define REAL3 vec3
+#define REAL4 vec4
 #endif
 
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Atoms {
-    vec4 values[];
+    REAL4 values[];
 } atoms;
 
 layout(set = 0, binding = 2, std430) readonly buffer CellOffsets {
@@ -24,9 +33,23 @@ layout(set = 0, binding = 3, std430) writeonly buffer CellAtoms {
     int values[];
 } cell_atoms;
 
+layout(set = 0, binding = 6, std430) readonly buffer FrameOrigins {
+    REAL4 values[];
+} frame_origins;
+
 layout(set = 0, binding = 7, std430) buffer CellCounts {
     int values[];
 } cell_counts;
+
+layout(set = 0, binding = 8, std430) writeonly buffer AtomsFSorted {
+    vec4 values[];
+} atoms_f_sorted;
+
+#ifndef FASTSASA_FP64
+layout(set = 0, binding = 15, std430) readonly buffer ShadowRadii {
+    float values[];
+} shadow_r2;
+#endif
 
 layout(push_constant) uniform Parameters {
     uint atom_count;
@@ -36,12 +59,11 @@ layout(push_constant) uniform Parameters {
     uint dim_x;
     uint dim_y;
     uint dim_z;
-    float probe_radius;
-    float cell_size;
-    float min_x;
-    float min_y;
-    float min_z;
-    float margin;
+    uint frame_atoms;
+    uint frame_centers;
+    REAL probe_radius;
+    REAL cell_size;
+    REAL margin;
 } params;
 
 void main()
@@ -49,15 +71,24 @@ void main()
     const uint atom_index = gl_GlobalInvocationID.x + params.base_index;
     if (atom_index >= params.atom_count) return;
 
-    const vec3 relative = (atoms.values[atom_index].xyz -
-                           vec3(params.min_x, params.min_y, params.min_z)) /
-                          params.cell_size;
+    const REAL4 atom = atoms.values[atom_index];
+    const uint frame = atom_index / params.frame_atoms;
+    precise REAL3 local = atom.xyz - frame_origins.values[frame].xyz;
+    // `precise` here and in cell_count.comp: both must pick the same cell.
+    precise REAL3 relative = local / params.cell_size;
     const ivec3 cell = clamp(ivec3(floor(relative)), ivec3(0),
                              ivec3(int(params.dim_x) - 1, int(params.dim_y) - 1,
                                    int(params.dim_z) - 1));
     const uint cell_index = uint(cell.x) + params.dim_x *
-                            (uint(cell.y) + params.dim_y * uint(cell.z));
+                            (uint(cell.y) + params.dim_y * (uint(cell.z) + params.dim_z * frame));
     const int slot = cell_offsets.values[cell_index] +
                      atomicAdd(cell_counts.values[cell_index], -1) - 1;
     cell_atoms.values[slot] = int(atom_index);
+#ifdef FASTSASA_FP64
+    precise double expanded = atom.w + params.probe_radius;
+    precise double expanded2 = expanded * expanded;
+    atoms_f_sorted.values[slot] = vec4(vec3(local), float(expanded2));
+#else
+    atoms_f_sorted.values[slot] = vec4(local, shadow_r2.values[atom_index - frame * params.frame_atoms]);
+#endif
 }

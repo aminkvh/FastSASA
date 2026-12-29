@@ -94,9 +94,10 @@ typedef struct fastsasa_context fastsasa_context;
 
 int fastsasa_context_create(fastsasa_context **context);
 /* Selects FASTSASA_PRECISION_FP64 or FASTSASA_PRECISION_FP32 for later
- * calculations on this context. Returns FASTSASA_DEVICE_UNSUPPORTED when a
- * Vulkan device lacks shaderFloat64 and FP64 is requested; select FP32 or use
- * the CPU backend in that case. */
+ * calculations on this context. FP64 Shrake-Rupley works on every Vulkan device;
+ * on one without shaderFloat64, FP64 Lee-Richards returns
+ * FASTSASA_DEVICE_UNSUPPORTED if Vulkan was requested by name and runs on the
+ * CPU if it was chosen automatically. */
 int fastsasa_context_set_precision(fastsasa_context *context, int precision);
 /* Returns the context's current precision constant (FP64 by default). */
 int fastsasa_context_precision(const fastsasa_context *context);

@@ -1,4 +1,5 @@
 #include "fastsasa_trajectory.h"
+#include "test_env.h"
 
 #include <math.h>
 #include <stdio.h>

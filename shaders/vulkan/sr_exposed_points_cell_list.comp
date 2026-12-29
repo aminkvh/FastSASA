@@ -62,6 +62,9 @@ layout(set = 0, binding = 8, std430) readonly buffer AtomsFSorted {
     vec4 values[];
 } atoms_f_sorted;
 #endif
+layout(set = 0, binding = 6, std430) readonly buffer FrameOrigins {
+    vec4 values[];
+} frame_origins;
 
 layout(push_constant) uniform Parameters {
     uint atom_count;
@@ -71,11 +74,10 @@ layout(push_constant) uniform Parameters {
     uint dim_x;
     uint dim_y;
     uint dim_z;
+    uint frame_atoms;
+    uint frame_centers;
     float probe_radius;
     float cell_size;
-    float min_x;
-    float min_y;
-    float min_z;
     float margin;
 } params;
 
@@ -89,8 +91,9 @@ void main()
     const uint atom_index = centers.values[output_index];
     const vec4 atom = atoms.values[atom_index];
     const float expanded_radius = atom.w + params.probe_radius;
-    const vec3 relative = (atom.xyz - vec3(params.min_x, params.min_y, params.min_z)) /
-                          params.cell_size;
+    // Read once: the store in the point loop keeps the compiler from hoisting it.
+    const vec3 origin = frame_origins.values[0].xyz;
+    const vec3 relative = (atom.xyz - origin) / params.cell_size;
     const ivec3 atom_cell = clamp(ivec3(floor(relative)), ivec3(0),
                                   ivec3(int(params.dim_x) - 1,
                                         int(params.dim_y) - 1,
@@ -132,9 +135,9 @@ void main()
 #ifdef FASTSASA_FP64
         // The prefilter shadow is grid-local, so the point is shifted the
         // same way before the FP32 comparison.
-        const f32vec3 point_f = f32vec3(point - vec3(params.min_x, params.min_y, params.min_z));
+        const f32vec3 point_f = f32vec3(point - origin);
 #else
-        const vec3 point_f = point - vec3(params.min_x, params.min_y, params.min_z);
+        const vec3 point_f = point - origin;
 #endif
         bool buried = false;
         for (uint ordinal = 0u; ordinal < 27u && !buried; ++ordinal) {

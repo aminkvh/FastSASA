@@ -25,6 +25,9 @@ layout(set = 0, binding = 3, std430) readonly buffer CellAtoms {
 layout(set = 0, binding = 4, std430) readonly buffer Centers {
     uint values[];
 } centers;
+layout(set = 0, binding = 6, std430) readonly buffer FrameOrigins {
+    vec4 values[];
+} frame_origins;
 
 layout(push_constant) uniform Parameters {
     uint atom_count;
@@ -34,11 +37,10 @@ layout(push_constant) uniform Parameters {
     uint dim_x;
     uint dim_y;
     uint dim_z;
+    uint frame_atoms;
+    uint frame_centers;
     float probe_radius;
     float cell_size;
-    float min_x;
-    float min_y;
-    float min_z;
     float margin;
 } params;
 
@@ -362,12 +364,17 @@ int neighbor_arcs(uint atom_index, int other_index, float slice_z,
     return 1;
 }
 
-bool insert_arc(float begin_angle, float end_angle,
-                inout float arc_begin[64], inout float arc_end[64],
-                inout int count)
+// The slice's arcs, sorted by start angle. Globals, not inout parameters:
+// AMD's Windows driver (22.20.14) miscompiles the array copies those imply,
+// and every area came out wrong.
+float arc_begin[64];
+float arc_end[64];
+int arc_total;
+
+bool insert_arc(float begin_angle, float end_angle)
 {
-    if (count >= 64) return false;
-    int position = count;
+    if (arc_total >= 64) return false;
+    int position = arc_total;
     while (position > 0 && arc_begin[position - 1] > begin_angle) {
         arc_begin[position] = arc_begin[position - 1];
         arc_end[position] = arc_end[position - 1];
@@ -375,16 +382,14 @@ bool insert_arc(float begin_angle, float end_angle,
     }
     arc_begin[position] = begin_angle;
     arc_end[position] = end_angle;
-    ++count;
+    ++arc_total;
     return true;
 }
 
 float exposed_arc_local(uint atom_index, ivec3 atom_cell, float slice_z,
                         float ri_prime, float ri_prime2, vec2 center)
 {
-    float arc_begin[64];
-    float arc_end[64];
-    int count = 0;
+    arc_total = 0;
     for (int dz = -1; dz <= 1; ++dz) {
         const int cz = atom_cell.z + dz;
         if (cz < 0 || cz >= int(params.dim_z)) continue;
@@ -410,21 +415,21 @@ float exposed_arc_local(uint atom_index, ivec3 atom_cell, float slice_z,
                     // with NaN so the host recomputes the whole atom with the
                     // CPU reference, keeping the result bit-identical.
                     if (arc_count >= 1 &&
-                        !insert_arc(arcs.x, arcs.y, arc_begin, arc_end, count)) {
+                        !insert_arc(arcs.x, arcs.y)) {
                         return exact_nan();
                     }
                     if (arc_count == 2 &&
-                        !insert_arc(arcs.z, arcs.w, arc_begin, arc_end, count)) {
+                        !insert_arc(arcs.z, arcs.w)) {
                         return exact_nan();
                     }
 #else
                     // FP32: the same NaN flag; the host recomputes the atom.
                     if (arc_count >= 1 &&
-                        !insert_arc(arcs.x, arcs.y, arc_begin, arc_end, count)) {
+                        !insert_arc(arcs.x, arcs.y)) {
                         return uintBitsToFloat(0x7fc00000u);
                     }
                     if (arc_count == 2 &&
-                        !insert_arc(arcs.z, arcs.w, arc_begin, arc_end, count)) {
+                        !insert_arc(arcs.z, arcs.w)) {
                         return uintBitsToFloat(0x7fc00000u);
                     }
 #endif
@@ -432,10 +437,10 @@ float exposed_arc_local(uint atom_index, ivec3 atom_cell, float slice_z,
             }
         }
     }
-    if (count == 0) return TWO_PI;
+    if (arc_total == 0) return TWO_PI;
     precise float exposed = arc_begin[0];
     float covered_until = arc_end[0];
-    for (int i = 1; i < count; ++i) {
+    for (int i = 1; i < arc_total; ++i) {
         if (covered_until < arc_begin[i]) exposed += arc_begin[i] - covered_until;
         covered_until = max(covered_until, arc_end[i]);
     }
@@ -459,7 +464,7 @@ void main()
     const vec4 atom = atoms.values[atom_index];
     precise float radius = atom.w + params.probe_radius;
     precise float delta = RN_DIV(2.0 * radius, float(params.point_count));
-    const vec3 relative = (atom.xyz - vec3(params.min_x, params.min_y, params.min_z)) /
+    const vec3 relative = (atom.xyz - frame_origins.values[0].xyz) /
                           params.cell_size;
     const ivec3 atom_cell = clamp(ivec3(floor(relative)), ivec3(0),
                                   ivec3(int(params.dim_x) - 1,

@@ -89,9 +89,11 @@ def check_fp64_shader_tuning(fastsasa: Path, root: Path, scratch: Path) -> None:
                                            *(xyz[axis] + (shift if index % 3 == axis else 0.0)
                                              for index, xyz in enumerate(atoms))))
     results = {}
-    for mode in ("reference", "mask", "tuned"):
+    for mode in ("reference", "mask", "tuned", "certified"):
         extra = {"FASTSASA_MASK_MIN_CENTERS": "1"}
-        if mode != "tuned":
+        if mode == "certified":
+            extra["FASTSASA_TEST_VULKAN_NO_FP64"] = "1"
+        elif mode != "tuned":
             extra["FASTSASA_VK_SR_KERNEL"] = mode
         process = invoke(fastsasa, root, "vulkan", "trajectory", "--topology", "tests/data/1ubq.pdb",
                          "--trajectory", str(trajectory), "--precision", "fp64",
@@ -99,8 +101,8 @@ def check_fp64_shader_tuning(fastsasa: Path, root: Path, scratch: Path) -> None:
         if process.returncode != 0:
             raise RuntimeError(process.stderr or process.stdout)
         results[mode] = [line.split(",")[1] for line in process.stdout.splitlines()[1:] if line]
-    if len(results["reference"]) != n_frames or results["mask"] != results["reference"] or \
-            results["tuned"] != results["reference"]:
+    if len(results["reference"]) != n_frames or \
+            any(results[mode] != results["reference"] for mode in results):
         raise RuntimeError("FP64 Vulkan trajectory results depend on the SR shader choice")
 
 
@@ -160,14 +162,29 @@ def main() -> int:
     close("LR FP32 total", cpu_lr["total_sasa"], vk_lr_fp32["total_sasa"],
           2.0e-2, 1.0e-4)
 
+    # Without shaderFloat64, FP64 Shrake-Rupley comes from FP32 shaders that
+    # hand every atom they cannot settle to the CPU reference; Lee-Richards
+    # needs the feature and is refused when Vulkan is requested by name.
     no_fp64 = {"FASTSASA_TEST_VULKAN_NO_FP64": "1"}
-    explicit_fp64 = invoke(
-        args.fastsasa, args.repo_root, "vulkan", "--shrake-rupley",
+    for kernel in ("mask", "reference"):
+        certified = invoke(
+            args.fastsasa, args.repo_root, "vulkan", "--shrake-rupley", "--resolution", "100",
+            "--precision", "fp64", "--no-cpu-fallback", *common,
+            extra_environment={**no_fp64, "FASTSASA_VK_SR_KERNEL": kernel},
+        )
+        if certified.returncode != 0:
+            raise RuntimeError(certified.stderr or certified.stdout)
+        certified_result = json.loads(certified.stdout)
+        close(f"SR FP64 without shaderFloat64 ({kernel})", vk_sr["total_sasa"],
+              certified_result["total_sasa"], 0.0)
+        close_atoms(f"SR FP64 without shaderFloat64 ({kernel})", vk_sr, certified_result, 0.0)
+    explicit_lr = invoke(
+        args.fastsasa, args.repo_root, "vulkan", "--lee-richards",
         "--precision", "fp64", "--no-cpu-fallback", *common,
         extra_environment=no_fp64,
     )
-    if explicit_fp64.returncode == 0 or "shaderFloat64" not in explicit_fp64.stderr:
-        raise RuntimeError("explicit Vulkan FP64 did not report missing shaderFloat64")
+    if explicit_lr.returncode == 0 or "shaderFloat64" not in explicit_lr.stderr:
+        raise RuntimeError("explicit Vulkan FP64 Lee-Richards did not report missing shaderFloat64")
 
     explicit_fp32 = invoke(
         args.fastsasa, args.repo_root, "vulkan", "--shrake-rupley",
@@ -177,19 +194,22 @@ def main() -> int:
     if explicit_fp32.returncode != 0:
         raise RuntimeError(explicit_fp32.stderr or explicit_fp32.stdout)
 
-    automatic_fallback = invoke(
-        args.fastsasa, args.repo_root, "auto", "--shrake-rupley",
-        "--precision", "fp64", *common,
-        extra_environment={
-            "FASTSASA_TEST_DISABLE_CUDA": "1",
-            "FASTSASA_TEST_VULKAN_NO_FP64": "1",
-        },
-    )
-    if automatic_fallback.returncode != 0:
-        raise RuntimeError(automatic_fallback.stderr or automatic_fallback.stdout)
-    fallback_result = json.loads(automatic_fallback.stdout)
-    close("automatic CPU fallback", cpu_sr["total_sasa"],
-          fallback_result["total_sasa"], 1.0e-9)
+    for algorithm, resolution, expected in (("--shrake-rupley", "100", cpu_sr), ("--lee-richards", "20", cpu_lr)):
+        automatic = invoke(
+            args.fastsasa, args.repo_root, "auto", algorithm, "--resolution", resolution,
+            "--precision", "fp64", *common,
+            extra_environment={"FASTSASA_TEST_DISABLE_CUDA": "1", **no_fp64},
+        )
+        if automatic.returncode != 0:
+            raise RuntimeError(automatic.stderr or automatic.stdout)
+        close(f"automatic selection without shaderFloat64 ({algorithm})", expected["total_sasa"],
+              json.loads(automatic.stdout)["total_sasa"], 1.0e-9)
+
+    for value, message in (("999", "out of range"), ("gpu", "must be a device index")):
+        bad_device = invoke(args.fastsasa, args.repo_root, "vulkan", "--no-cpu-fallback", *common,
+                            extra_environment={"FASTSASA_VK_DEVICE": value})
+        if bad_device.returncode == 0 or message not in bad_device.stderr:
+            raise RuntimeError(f"FASTSASA_VK_DEVICE={value} was not rejected")
 
     bad_precision = invoke(args.fastsasa, args.repo_root, "vulkan",
                            "--precision", "fp16", *common)

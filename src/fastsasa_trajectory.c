@@ -1,5 +1,7 @@
 #include "fastsasa_trajectory.h"
 #include "fastsasa_backend_internal.h"
+#include "fastsasa_cpu.h"
+#include "fastsasa_device.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -129,7 +131,8 @@ sum_residues(const double *atom_sasa,
 static int
 sum_selections(const double *atom_sasa,
                const unsigned int *selection_masks,
-               int n_atoms,
+               const int *atoms,          /* atom of each area; NULL: all in order */
+               int n_areas,
                int n_selections,
                double *selection_sasa)
 {
@@ -142,10 +145,12 @@ sum_selections(const double *atom_sasa,
     compensation = (double *)calloc((size_t)n_selections, sizeof(double));
     if (compensation == NULL) return FASTSASA_MEMORY_ERROR;
     memset(selection_sasa, 0, sizeof(double) * (size_t)n_selections);
-    for (int atom = 0; atom < n_atoms; ++atom) {
+    for (int area = 0; area < n_areas; ++area) {
+        const unsigned int mask = selection_masks[atoms != NULL ? atoms[area] : area];
+
         for (int selection = 0; selection < n_selections; ++selection) {
-            if (selection_masks[atom] & (1u << selection)) {
-                kahan_add(atom_sasa[atom],
+            if (mask & (1u << selection)) {
+                kahan_add(atom_sasa[area],
                           &selection_sasa[selection],
                           &compensation[selection]);
             }
@@ -153,6 +158,119 @@ sum_selections(const double *atom_sasa,
     }
     free(compensation);
     return FASTSASA_SUCCESS;
+}
+
+/* Where the areas of a run of merged frames go; unused outputs are NULL. */
+typedef struct {
+    const fastsasa_sr_input *input;    /* constants; residue_ids and selections */
+    double *atom_sasa;
+    double *total_sasa;
+    double *residue_sasa;
+    double *selection_sasa;
+} frame_sinks;
+
+typedef struct {
+    const frame_sinks *sinks;
+    const double *areas;
+    int first;
+    int n_areas;                       /* per frame */
+    int *status;                       /* per frame */
+} collect_job;
+
+static void
+collect_frame(void *arg, int index)
+{
+    const collect_job *job = (const collect_job *)arg;
+    const frame_sinks *sinks = job->sinks;
+    const fastsasa_sr_input *input = sinks->input;
+    const double *areas = job->areas + (size_t)index * (size_t)job->n_areas;
+    const size_t frame = (size_t)job->first + (size_t)index;
+    int status = FASTSASA_SUCCESS;
+
+    if (sinks->atom_sasa != NULL) {
+        memcpy(sinks->atom_sasa + frame * (size_t)input->n_atoms, areas, sizeof(double) * (size_t)job->n_areas);
+    }
+    if (sinks->total_sasa != NULL) sum_atoms(areas, job->n_areas, &sinks->total_sasa[frame]);
+    if (sinks->residue_sasa != NULL) {
+        status = sum_residues(areas, input->residue_ids, job->n_areas, input->n_residues,
+                              sinks->residue_sasa + frame * (size_t)input->n_residues);
+    }
+    if (status == FASTSASA_SUCCESS && sinks->selection_sasa != NULL) {
+        status = sum_selections(areas, input->selection_masks, input->active_center_indices, job->n_areas,
+                                input->n_selections, sinks->selection_sasa + frame * (size_t)input->n_selections);
+    }
+    job->status[index] = status;
+}
+
+/*
+ * Runs a Shrake-Rupley trajectory with many frames per CUDA launch and up to
+ * three launches in flight: while the device works on two, the host sums the
+ * areas of the one just finished and packs the next, both on the CPU pool.
+ * Results are the per-frame path's bit for bit. Returns 0 when the launches
+ * do not apply or one failed; the caller then runs frame by frame, which
+ * also reports the error if the input is at fault.
+ */
+static int
+run_merged_frames(fastsasa_context *context,
+                  const fastsasa_soa_frames *frames,
+                  const frame_sinks *sinks)
+{
+    enum { MAX_IN_FLIGHT = 3, MAX_LAUNCH = 128 };
+    struct { int first, count, used; } slots[MAX_IN_FLIGHT] = {{0, 0, 0}};
+    fastsasa_sr_input input = *sinks->input;
+    const int n_areas = input.active_center_indices != NULL ? input.n_active_centers : input.n_atoms;
+    int frame_status[MAX_LAUNCH];
+    fastsasa_context **lanes;
+    int launch;
+    int n_lanes;
+    int next = 0;
+    int ok = 1;
+
+    if (frames->n_frames < 2 || strcmp(fastsasa_context_backend(context), "cuda") != 0) return 0;
+    launch = fastsasa_device_merged_frames(input.n_atoms, n_areas, input.n_points, frames->n_frames);
+    if (launch <= 0) return 0;
+    if (launch > MAX_LAUNCH) launch = MAX_LAUNCH;
+    n_lanes = (frames->n_frames - 1) / launch + 1;
+    if (n_lanes > MAX_IN_FLIGHT) n_lanes = MAX_IN_FLIGHT;
+    lanes = fastsasa_context_lanes(context, &n_lanes);
+    if (lanes == NULL) return 0;
+
+    for (int turn = 0, idle = 0; idle < n_lanes; ++turn) {
+        const int lane = turn % n_lanes;
+
+        if (slots[lane].count > 0) {
+            const double *areas = NULL;
+            const int status = fastsasa_context_merged_wait(lanes[lane], &areas);
+            collect_job job = {sinks, areas, slots[lane].first, n_areas, frame_status};
+
+            if (status != FASTSASA_SUCCESS) ok = 0;
+            if (ok) {
+                fastsasa_cpu_parallel_for(slots[lane].count, collect_frame, &job);
+                for (int i = 0; i < slots[lane].count; ++i) ok &= frame_status[i] == FASTSASA_SUCCESS;
+            }
+            slots[lane].count = 0;
+        }
+        if (ok && next < frames->n_frames) {
+            const int left = frames->n_frames - next;
+            const size_t offset = (size_t)next * (size_t)input.n_atoms;
+
+            input.x = frames->x + offset;
+            input.y = frames->y + offset;
+            input.z = frames->z + offset;
+            if (fastsasa_context_merged_submit(lanes[lane], &input, left < launch ? left : launch,
+                                               !slots[lane].used, &slots[lane].count) != FASTSASA_SUCCESS) {
+                /* part of the launch may be queued already */
+                (void)fastsasa_context_synchronize(lanes[lane]);
+                slots[lane].count = 0;
+                ok = 0;
+            }
+            slots[lane].first = next;
+            slots[lane].used = 1;
+            next += slots[lane].count;
+        }
+        idle = slots[lane].count > 0 ? 0 : idle + 1;
+    }
+    return ok;
 }
 
 static int
@@ -238,6 +356,17 @@ fastsasa_context_calc_trajectory_soa(fastsasa_context *context,
         /* Batched Vulkan execution is a throughput path; on any failure the
          * validated per-frame loop below remains the correct fallback. */
         status = FASTSASA_SUCCESS;
+    }
+
+    if (algorithm == FASTSASA_ALGORITHM_SHRAKE_RUPLEY) {
+        const frame_sinks sinks = {&input, atom_sasa_frames, total_sasa, residue_sasa_frames, NULL};
+
+        if (run_merged_frames(context, frames, &sinks)) {
+            free(scratch_sasa);
+            free(test_points);
+            free(expanded_radii);
+            return FASTSASA_SUCCESS;
+        }
     }
 
     if (algorithm == FASTSASA_ALGORITHM_SHRAKE_RUPLEY &&
@@ -433,6 +562,18 @@ fastsasa_context_calc_trajectory_soa_selection(fastsasa_context *context,
         status = FASTSASA_SUCCESS;
     }
 
+    if (algorithm == FASTSASA_ALGORITHM_SHRAKE_RUPLEY && (!selected_center || n_active_centers > 0)) {
+        const frame_sinks sinks = {&input, NULL, total_sasa, NULL, selection_sasa_frames};
+
+        if (run_merged_frames(context, frames, &sinks)) {
+            free(active_center_indices);
+            free(scratch_sasa);
+            free(test_points);
+            free(expanded_radii);
+            return FASTSASA_SUCCESS;
+        }
+    }
+
     if (selected_center && frames->n_frames > 1) {
         int n_lanes = fastsasa_recommended_parallel_frames(topology->n_atoms,
                                                          n_points,
@@ -488,6 +629,7 @@ fastsasa_context_calc_trajectory_soa_selection(fastsasa_context *context,
             if (status == FASTSASA_SUCCESS) {
                 status = sum_selections(scratch_sasa,
                                         selection_masks,
+                                        NULL,
                                         topology->n_atoms,
                                         n_selections,
                                         input.selection_sasa);

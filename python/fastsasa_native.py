@@ -8,6 +8,7 @@ coordinate and radius arrays, and optional residue/selection masks. Use
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import sys
 import threading
@@ -277,14 +278,24 @@ def _cached_fibonacci_sphere_points(n_points):
     if n_points <= 0:
         raise ValueError("n_points must be positive")
 
+    # The library's generator (test_points_new), operation for operation, so a
+    # frame gives the same areas alone and in a batch: running sums, and the
+    # C library's sine and cosine rather than numpy's.
     dz = 2.0 / n_points
     increment = np.pi * (3.0 - np.sqrt(5.0))
-    index = np.arange(n_points, dtype=np.float64)
-    z = 1.0 - dz / 2.0 - index * dz
-    radius = np.sqrt(np.maximum(0.0, 1.0 - z * z))
-    longitude = index * increment
+    steps = np.full(n_points, dz)
+    steps[0] = 1.0 - dz / 2.0
+    z = np.subtract.accumulate(steps)
+    radius = np.sqrt(1.0 - z * z)
+    steps = np.full(n_points, increment)
+    steps[0] = 0.0
+    longitude = np.add.accumulate(steps)
     points = np.column_stack(
-        (np.cos(longitude) * radius, np.sin(longitude) * radius, z)
+        (
+            np.array([math.cos(value) for value in longitude]) * radius,
+            np.array([math.sin(value) for value in longitude]) * radius,
+            z,
+        )
     )
     flat_points = np.ascontiguousarray(points.reshape(-1))
     flat_points.setflags(write=False)
@@ -516,7 +527,7 @@ class SasaEngine:
             self._ctx, precision_value
         )
         if precision_status != FASTSASA_SUCCESS:
-            # Typically a Vulkan device without shaderFloat64 asked for the
+            # Typically a Vulkan device that cannot give FP64 results asked for the
             # FP64 default. Only an explicit backend request keeps the error.
             if request == "auto":
                 self._lib.fastsasa_context_free(self._ctx)
@@ -659,7 +670,7 @@ class SasaEngine:
         input_data.n_active_centers = 0
         input_data.force_double_precision = 0
 
-        if self._run_vulkan_batch(
+        if self._run_batch(
             coords, base_radii, probe_radius, n_points, 0,
             totals, atom_values, residue_array, residue_values,
             selection_array, n_selections, selection_values,
@@ -801,7 +812,7 @@ class SasaEngine:
         input_data.force_double_precision = 0
 
         batch_atom_values = atom_values if atom_sasa else None
-        if self._run_vulkan_batch(
+        if self._run_batch(
             coords, base_radii, probe_radius, n_slices, 1,
             totals, batch_atom_values, residue_array, residue_values,
             selection_array, n_selections, selection_values,
@@ -1014,7 +1025,7 @@ class SasaEngine:
             totals, atom_values, residue_values, selection_values, as_result
         )
 
-    def _run_vulkan_batch(
+    def _run_batch(
         self,
         coords,
         radii,
@@ -1029,7 +1040,9 @@ class SasaEngine:
         n_selections,
         selection_values,
     ):
-        if self.backend != "vulkan" or coords.shape[0] <= 1:
+        """Hand several frames to the library in one call, which runs many
+        frames per device launch. False when the frame loop must do it."""
+        if self.backend == "cpu" or coords.shape[0] <= 1:
             return False
         if atom_values is not None and (
             residue_values is not None or selection_values is not None

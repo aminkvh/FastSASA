@@ -1,4 +1,5 @@
 #include "fastsasa_vulkan_internal.h"
+#include "fastsasa_backend_internal.h"
 #include "fastsasa_cpu.h"
 
 /* volk loads the Vulkan loader at runtime so FastSASA binaries do not carry a
@@ -6,8 +7,8 @@
 #include "volk.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,14 +25,14 @@ namespace {
 #include "fastsasa_vk_cell_count_spv.h"
 #include "fastsasa_vk_cell_scan_spv.h"
 #include "fastsasa_vk_cell_fill_spv.h"
-#include "fastsasa_vk_cell_gather_spv.h"
+#include "fastsasa_vk_widen_spv.h"
+#include "fastsasa_vk_widen_fp64_spv.h"
 #include "fastsasa_vk_sr_cell_list_32_spv.h"
 #include "fastsasa_vk_sr_cell_list_64_spv.h"
 #include "fastsasa_vk_sr_cell_list_sg_spv.h"
 #include "fastsasa_vk_lee_richards_cell_spv.h"
 #include "fastsasa_vk_lee_richards_reduce_spv.h"
 #include "fastsasa_vk_cell_count_fp64_spv.h"
-#include "fastsasa_vk_cell_gather_fp64_spv.h"
 #include "fastsasa_vk_cell_fill_fp64_spv.h"
 #include "fastsasa_vk_sr_cell_list_fp64_32_spv.h"
 #include "fastsasa_vk_sr_cell_list_fp64_64_spv.h"
@@ -47,17 +48,74 @@ namespace {
 #include "fastsasa_vk_sr_mask_fp32_w3_spv.h"
 #include "fastsasa_vk_sr_mask_fp64_w4_spv.h"
 #include "fastsasa_vk_sr_mask_fp32_w4_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w5_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w5_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w6_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w6_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w7_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w7_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w8_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w8_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w9_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w9_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w10_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w10_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w11_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w11_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w12_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w12_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w13_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w13_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w14_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w14_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w15_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w15_spv.h"
+#include "fastsasa_vk_sr_mask_fp64_w16_spv.h"
+#include "fastsasa_vk_sr_mask_fp32_w16_spv.h"
+
+/* mask SR shaders by 64-point word count (up to 1,024 points) */
+constexpr int kVkMaskMaxWords = 16;
+#define FASTSASA_VK_MASK_BLOBS(p) \
+    {fastsasa_vk_sr_mask_##p##_w1_spv, fastsasa_vk_sr_mask_##p##_w2_spv, fastsasa_vk_sr_mask_##p##_w3_spv, \
+     fastsasa_vk_sr_mask_##p##_w4_spv, fastsasa_vk_sr_mask_##p##_w5_spv, fastsasa_vk_sr_mask_##p##_w6_spv, \
+     fastsasa_vk_sr_mask_##p##_w7_spv, fastsasa_vk_sr_mask_##p##_w8_spv, fastsasa_vk_sr_mask_##p##_w9_spv, \
+     fastsasa_vk_sr_mask_##p##_w10_spv, fastsasa_vk_sr_mask_##p##_w11_spv, fastsasa_vk_sr_mask_##p##_w12_spv, \
+     fastsasa_vk_sr_mask_##p##_w13_spv, fastsasa_vk_sr_mask_##p##_w14_spv, fastsasa_vk_sr_mask_##p##_w15_spv, \
+     fastsasa_vk_sr_mask_##p##_w16_spv}
+#define FASTSASA_VK_MASK_LENS(p) \
+    {fastsasa_vk_sr_mask_##p##_w1_spv_len, fastsasa_vk_sr_mask_##p##_w2_spv_len, fastsasa_vk_sr_mask_##p##_w3_spv_len, \
+     fastsasa_vk_sr_mask_##p##_w4_spv_len, fastsasa_vk_sr_mask_##p##_w5_spv_len, fastsasa_vk_sr_mask_##p##_w6_spv_len, \
+     fastsasa_vk_sr_mask_##p##_w7_spv_len, fastsasa_vk_sr_mask_##p##_w8_spv_len, fastsasa_vk_sr_mask_##p##_w9_spv_len, \
+     fastsasa_vk_sr_mask_##p##_w10_spv_len, fastsasa_vk_sr_mask_##p##_w11_spv_len, fastsasa_vk_sr_mask_##p##_w12_spv_len, \
+     fastsasa_vk_sr_mask_##p##_w13_spv_len, fastsasa_vk_sr_mask_##p##_w14_spv_len, fastsasa_vk_sr_mask_##p##_w15_spv_len, \
+     fastsasa_vk_sr_mask_##p##_w16_spv_len}
 
 constexpr uint32_t kBinThreads = 128;
 constexpr uint32_t kSrThreads = 64;
-/* Below this many centres per dispatch the point-parallel reference shaders
+/* Shrake-Rupley launches (calculate_shrake_rupley): many small frames are
+ * merged into one system per launch, so every stage is a single dispatch and
+ * the device sees enough work to stay busy. About kLaunchCenters computed
+ * atom-frames fill the GPUs measured (RTX 3060, Radeon iGPU) while keeping a
+ * submission to milliseconds; the other limits bound a launch's memory. A
+ * frame that exceeds a limit on its own runs as a launch of one. */
+constexpr uint32_t kLaunchCenters = 128u * 1024u;
+constexpr uint32_t kLaunchFrames = 128u;   /* origins also fit vkCmdUpdateBuffer */
+constexpr uint32_t kLaunchAtoms = 1024u * 1024u;
+constexpr uint64_t kLaunchCells = 4ull * 1024ull * 1024ull;
+constexpr VkDeviceSize kLaunchParkingBytes = 96ull * 1024ull * 1024ull;
+/* Launches in flight at once, each on its own lane of buffers: the host packs
+ * the next one and reads the last one back while the device works. */
+constexpr uint32_t kVkLanes = 3;
+/* Storage-buffer bindings of the shared descriptor layout. */
+constexpr uint32_t kVkBindings = 16;
+/* Below this many centres per launch the point-parallel reference shaders
  * win (FASTSASA_MASK_MIN_CENTERS overrides it); below this many centre-frames
- * per context the table setup does not pay for itself. Both measured on an
- * RTX 4060 Ti. Above them, which FP64 shader is faster depends on the device
+ * per context, times the points of each, the table setup does not pay for
+ * itself. Both measured on an RTX 4060 Ti. Above them, which shader is faster depends on the device
  * (on an RTX A5000 the FP64 mask shaders are slower), so each context times
  * both once and keeps the faster; see mask_tuning. */
 constexpr uint32_t kMaskMinCenters = 2048u;
-constexpr uint64_t kMaskMinWork = 512u * 1024u;
+constexpr uint64_t kMaskMinWork = 100u * 512u * 1024u;
 
 uint32_t mask_min_centers()
 {
@@ -69,6 +127,14 @@ uint32_t mask_min_centers()
     return static_cast<uint32_t>(parsed);
 }
 constexpr uint64_t kMaxCells = 16ull * 1024ull * 1024ull;
+/* Atoms and sphere points per frame the shaders' 32-bit indices and
+ * uncertainty flag (sr_cell_list.comp) leave room for. */
+constexpr uint32_t kMaxAtoms = 1u << 28;
+constexpr uint32_t kMaxPoints = 1u << 22;
+/* Matches the SR shaders: neighbours an invocation can park, and the count
+ * that marks a centre a certified run could not settle. */
+constexpr VkDeviceSize kMaskPending = 32;
+constexpr uint32_t kCountUncertain = 0xFFFFFFFEu;
 constexpr double kPi = 3.14159265358979323846;
 
 /* Mirrors the CUDA backend's kill switch: the FP32-prefiltered FP64 path is
@@ -122,12 +188,11 @@ struct ParametersT {
     uint32_t base_index;
     uint32_t dim_x;
     uint32_t dim_y;
-    uint32_t dim_z;
+    uint32_t dim_z;                       /* of one frame; frames are stacked along z */
+    uint32_t frame_atoms;
+    uint32_t frame_centers;
     Real probe_radius;
     Real cell_size;
-    Real min_x;
-    Real min_y;
-    Real min_z;
     Real margin;
 };
 
@@ -136,6 +201,23 @@ struct Buffer {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void *mapped = nullptr;
     VkDeviceSize capacity = 0;
+    bool zeroed = false;                  /* cell counts: known to be all zero */
+};
+
+/* How a Shrake-Rupley run gets its answer. kCertified runs the FP32 shaders
+ * with an error margin and recomputes the atoms they cannot settle on the
+ * host, for FP64 results without shaderFloat64. */
+enum SrMode { kSrFp32 = 0, kSrFp64 = 1, kSrCertified = 2 };
+
+/* Shaders, created on first use: a context needs only a few of them, and
+ * compiling all of them would dominate its creation. The mask shaders come
+ * last, indexed by their 64-point word count. */
+enum Program {
+    kProgramCount32, kProgramCount64, kProgramFill32, kProgramFill64, kProgramWiden32, kProgramWiden64,
+    kProgramScan, kProgramLr32, kProgramLr64, kProgramLrReduce32, kProgramLrReduce64, kProgramExposed,
+    kProgramReference,                    /* [mode][32 lanes, 64 lanes, subgroup] */
+    kProgramMask = kProgramReference + 3 * 3, /* [mode][words - 1] */
+    kPrograms = kProgramMask + 3 * kVkMaskMaxWords
 };
 
 void check(VkResult result, const char *operation)
@@ -181,6 +263,22 @@ VkMemoryPropertyFlags readback_memory_flags(VkPhysicalDevice physical)
     return VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 }
 
+/* FASTSASA_VK_DEVICE=<index> picks a compute device when the caller did not
+ * name one; -1 when unset. Indices count the Vulkan 1.1 compute devices in
+ * the loader's order, as listed by the out-of-range error. */
+int device_index_from_env()
+{
+    const char *value = std::getenv("FASTSASA_VK_DEVICE");
+    if (value == nullptr || value[0] == '\0') return -1;
+    char *end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < 0 || parsed > 1024) {
+        throw std::runtime_error(std::string("FASTSASA_VK_DEVICE must be a device index (0, 1, ...), not '") +
+                                 value + "'");
+    }
+    return static_cast<int>(parsed);
+}
+
 VkPhysicalDevice select_device(VkInstance instance,
                                int requested_index,
                                uint32_t *queue_family,
@@ -198,6 +296,9 @@ VkPhysicalDevice select_device(VkInstance instance,
     }
     devices.resize(count);
 
+    const int env_index = requested_index < 0 ? device_index_from_env() : -1;
+    if (env_index >= 0) requested_index = env_index;
+    std::string available;                /* for the out-of-range error */
     VkPhysicalDevice fallback = VK_NULL_HANDLE;
     uint32_t fallback_family = 0;
     VkPhysicalDeviceProperties fallback_properties{};
@@ -228,6 +329,8 @@ VkPhysicalDevice select_device(VkInstance instance,
                 *selected_properties = properties;
                 return candidate;
             }
+            available += (compute_index > 0 ? ", " : "") + std::to_string(compute_index) + ": " +
+                         properties.deviceName;
             ++compute_index;
             if (requested_index < 0 &&
                 properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
@@ -244,7 +347,9 @@ VkPhysicalDevice select_device(VkInstance instance,
         }
     }
     if (requested_index >= 0) {
-        throw std::runtime_error("requested Vulkan compute device index is unavailable");
+        throw std::runtime_error((env_index >= 0 ? "FASTSASA_VK_DEVICE=" : "Vulkan device index ") +
+                                 std::to_string(requested_index) + " is out of range (available devices: " +
+                                 (available.empty() ? "none" : available) + ")");
     }
     if (fallback == VK_NULL_HANDLE) {
         if (requested_index == FASTSASA_VK_AUTO_HARDWARE && compute_index > 0) {
@@ -266,6 +371,7 @@ struct fastsasa_vk_context {
     VkPhysicalDeviceProperties properties{};
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties memory{};
     uint32_t queue_family = 0;
     uint32_t subgroup_size = 0;
     uint32_t sr_workgroup_size = 64;
@@ -274,38 +380,15 @@ struct fastsasa_vk_context {
     bool shader_float64 = false;
     VkDescriptorSetLayout descriptor_layout = VK_NULL_HANDLE;
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
-    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-    VkShaderModule count_shader = VK_NULL_HANDLE;
-    VkShaderModule scan_shader = VK_NULL_HANDLE;
-    VkShaderModule fill_shader = VK_NULL_HANDLE;
-    VkShaderModule gather_shader = VK_NULL_HANDLE;
-    VkShaderModule gather_fp64_shader = VK_NULL_HANDLE;
-    VkShaderModule sr32_shader = VK_NULL_HANDLE;
-    VkShaderModule sr64_shader = VK_NULL_HANDLE;
-    VkShaderModule sr_sg_shader = VK_NULL_HANDLE;
-    VkShaderModule lr_shader = VK_NULL_HANDLE;
-    VkShaderModule lr_reduce_shader = VK_NULL_HANDLE;
-    VkShaderModule count_fp64_shader = VK_NULL_HANDLE;
-    VkShaderModule fill_fp64_shader = VK_NULL_HANDLE;
-    VkShaderModule sr_fp64_32_shader = VK_NULL_HANDLE;
-    VkShaderModule sr_fp64_64_shader = VK_NULL_HANDLE;
-    VkShaderModule sr_fp64_sg_shader = VK_NULL_HANDLE;
-    VkShaderModule lr_fp64_shader = VK_NULL_HANDLE;
-    VkShaderModule lr_reduce_fp64_shader = VK_NULL_HANDLE;
-    VkShaderModule sr_exposed_points_fp64_shader = VK_NULL_HANDLE;
-    /* mask-accelerated SR: [fp32/fp64][words-1] */
-    VkShaderModule sr_mask_shader[2][4]{};
-    VkPipeline sr_mask_pipeline[2][4]{};
-    bool mask_sr = false;                 /* device can run the mask shaders */
-    bool mask_sr_active = false;          /* the current dispatch uses one */
-    bool mask_sr_ready = false;           /* prepared for the current dispatch */
-    uint64_t mask_work = 0;               /* centre-frames dispatched so far */
-    /* Run-time FP64 choice between the mask and reference SR shaders, per
-     * (points, centre-count octave): the first eligible
-     * dispatch warms the mask path, the next two time reference then mask
-     * under a host timer, then the faster (per frame) is kept. Both give
-     * identical results, so the choice only affects speed. */
+    VkPipeline pipelines[kPrograms]{};
+    VkCommandPool command_pool = VK_NULL_HANDLE;
+    bool mask_sr = true;                  /* mask shaders allowed (FASTSASA_VK_SR_KERNEL) */
+    uint64_t mask_work = 0;               /* centre-frames times points dispatched so far */
+    /* Run-time choice between the mask and reference SR shaders, which give
+     * identical results, per (mode, points, centre-count octave): four
+     * launches on warm buffers time mask and reference alternately under a
+     * host timer, then the faster is kept. The choice only affects speed. */
     struct MaskTuning {
         uint32_t key = 0;
         int trials = 0;
@@ -314,57 +397,57 @@ struct fastsasa_vk_context {
         int decision = -1;                /* -1 tuning, 0 reference, 1 mask */
     };
     std::vector<MaskTuning> mask_tuning;
-    int mask_trial = -1;                  /* mask_tuning index timed by this dispatch */
-    bool mask_trial_is_mask = false;
+    uint64_t buffers_created = 0;
     /* Measured Lee-Richards slice throughput (workgroups per second), FP32
      * and FP64, used to size submissions; 0 until the first measurement. */
     double lr_groups_per_second[2] = {0.0, 0.0};
+    int mask_table_n_points = 0;
+    std::vector<double> mask_table_points;
     VkDeviceSize mask_table_upload_bytes = 0; /* staged table not yet copied */
+    /* Shared by every launch of a call. */
+    /* As sr_mask.comp reads them. */
+    struct MaskParams {
+        uint32_t resolution, tbins;
+        float lim_pad;
+        uint32_t cell_order;
+        float dot_pad;
+    } mask_params_value{};
     Buffer mask_params;
     Buffer mask_table;
     Buffer staging_mask_table;
-    Buffer mask_pending;
-    Buffer mask_pending_slot;
-    Buffer placeholder;                   /* bound where a mask buffer is absent */
-    VkQueryPool profile_pool = VK_NULL_HANDLE; /* GPU timestamps, FASTSASA_VK_PROFILE */
-    int mask_table_n_points = 0;
-    std::vector<double> mask_table_points;
-    VkPipeline count_pipeline = VK_NULL_HANDLE;
-    VkPipeline scan_pipeline = VK_NULL_HANDLE;
-    VkPipeline fill_pipeline = VK_NULL_HANDLE;
-    VkPipeline gather_pipeline = VK_NULL_HANDLE;
-    VkPipeline gather_fp64_pipeline = VK_NULL_HANDLE;
-    VkPipeline sr32_pipeline = VK_NULL_HANDLE;
-    VkPipeline sr64_pipeline = VK_NULL_HANDLE;
-    VkPipeline sr_sg_pipeline = VK_NULL_HANDLE;
-    VkPipeline lr_pipeline = VK_NULL_HANDLE;
-    VkPipeline lr_reduce_pipeline = VK_NULL_HANDLE;
-    VkPipeline count_fp64_pipeline = VK_NULL_HANDLE;
-    VkPipeline fill_fp64_pipeline = VK_NULL_HANDLE;
-    VkPipeline sr_fp64_32_pipeline = VK_NULL_HANDLE;
-    VkPipeline sr_fp64_64_pipeline = VK_NULL_HANDLE;
-    VkPipeline sr_fp64_sg_pipeline = VK_NULL_HANDLE;
-    VkPipeline lr_fp64_pipeline = VK_NULL_HANDLE;
-    VkPipeline lr_reduce_fp64_pipeline = VK_NULL_HANDLE;
-    VkPipeline sr_exposed_points_fp64_pipeline = VK_NULL_HANDLE;
-    VkCommandPool command_pool = VK_NULL_HANDLE;
-    VkCommandBuffer command = VK_NULL_HANDLE;
-    Buffer atoms;
     Buffer points;
-    Buffer heads;       /* cell_offsets: cells + 1 exclusive prefix sums */
-    Buffer next;        /* cell_atoms: atom indices grouped by cell */
-    Buffer cell_counts; /* per-cell counts, then fill cursors */
-    Buffer atoms_shadow_sorted; /* FP32 shadow in cell order */
     Buffer centers;
-    Buffer areas;
-    Buffer exposed_points;         /* atom_count * point_count uints */
-    Buffer staging_atoms;
-    Buffer staging_points;
-    Buffer staging_centers;
-    Buffer staging_areas;
+    Buffer atom_radii;                    /* one frame's radii ... */
+    Buffer shadow_r2;                     /* ... and expanded radii squared, as float */
+    Buffer staging_shared;                /* points, centres, radii, r2 */
+    Buffer lr_slices;                     /* Lee-Richards slice areas */
+    Buffer exposed_points;                /* atom_count * point_count uints */
     Buffer staging_exposed_points;
-    Buffer atoms_shadow;
-    Buffer staging_atoms_shadow;
+    Buffer placeholder;                   /* bound where a launch has no buffer */
+    /* What one launch owns, so several can be in flight. Lee-Richards and
+     * the surface-point export use lane 0. */
+    struct Lane {
+        Buffer atoms;
+        Buffer coords;                    /* float frame upload (widen.comp) */
+        Buffer origins;                   /* per-frame grid origin */
+        Buffer heads;                     /* cell_offsets: cells + 1 exclusive prefix sums */
+        Buffer next;                      /* cell_atoms: atom indices grouped by cell */
+        Buffer cell_counts;               /* per-cell counts, then fill cursors */
+        Buffer atoms_shadow_sorted;       /* float records in cell order */
+        Buffer areas;                     /* exposed counts, or Lee-Richards areas */
+        Buffer mask_pending;
+        Buffer mask_pending_slot;
+        Buffer staging_atoms;
+        Buffer staging_areas;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkCommandBuffer command = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        VkQueryPool profile_pool = VK_NULL_HANDLE; /* GPU timestamps, FASTSASA_VK_PROFILE */
+        bool in_flight = false;
+        uint32_t first_frame = 0;
+        uint32_t frame_count = 0;
+    };
+    Lane lanes[kVkLanes];
     std::string error;
 };
 
@@ -374,12 +457,19 @@ namespace {
  * timeout on a long Lee-Richards dispatch, for example) can still report
  * VK_SUCCESS, with the results never copied back. The readback buffer is
  * therefore filled with all-ones bytes before every submit, a bit pattern no
- * result has (the NaN marker for CPU recompute is the canonical quiet NaN),
- * and any survivor fails the call instead of returning stale or zero areas. */
+ * result has (the NaN marker for CPU recompute is the canonical quiet NaN,
+ * COUNT_UNCERTAIN is one less), and any survivor fails the call instead of
+ * returning stale or zero areas. */
 void poison_readback(Buffer *buffer,
                      VkDeviceSize bytes)
 {
     std::memset(buffer->mapped, 0xFF, static_cast<size_t>(bytes));
+}
+
+[[noreturn]] void throw_unfinished()
+{
+    throw std::runtime_error("the GPU did not finish the calculation (driver timeout or device reset); "
+                             "no results were returned");
 }
 
 template <typename Real>
@@ -391,10 +481,7 @@ void require_readback(const Real *values,
         std::memcpy(bytes, &values[i], sizeof(Real));
         bool all_ones = true;
         for (unsigned char byte : bytes) all_ones = all_ones && byte == 0xFFu;
-        if (all_ones) {
-            throw std::runtime_error("the GPU did not finish the calculation (driver timeout or device reset); "
-                                     "no results were returned");
-        }
+        if (all_ones) throw_unfinished();
     }
 }
 
@@ -408,12 +495,32 @@ void check_storage_range(const fastsasa_vk_context *context,
     }
 }
 
+void record_barrier(VkCommandBuffer command,
+                    VkPipelineStageFlags source_stage,
+                    VkAccessFlags source_access,
+                    VkPipelineStageFlags target_stage,
+                    VkAccessFlags target_access)
+{
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = source_access;
+    barrier.dstAccessMask = target_access;
+    vkCmdPipelineBarrier(command, source_stage, target_stage, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+/* Makes a stage's shader writes visible to the next stage. */
+void record_stage_barrier(VkCommandBuffer command)
+{
+    record_barrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+}
+
 /* Issues a 1D dispatch in chunks that respect maxComputeWorkGroupCount[0]
  * (spec minimum 65,535). Each chunk re-pushes the constants with the shader
  * index offset advanced by indices_per_group per submitted workgroup, so
  * arbitrarily large systems run on spec-minimum devices. */
 template <typename Real>
-void dispatch_chunked(fastsasa_vk_context *context,
+void dispatch_chunked(const fastsasa_vk_context *context,
+                      VkCommandBuffer command,
                       ParametersT<Real> parameters,
                       uint64_t total_groups,
                       uint32_t indices_per_group,
@@ -428,74 +535,11 @@ void dispatch_chunked(fastsasa_vk_context *context,
             std::min<uint64_t>(end_group - issued, group_limit));
         parameters.base_index =
             static_cast<uint32_t>(issued * indices_per_group);
-        vkCmdPushConstants(context->command, context->pipeline_layout,
+        vkCmdPushConstants(command, context->pipeline_layout,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters),
                            &parameters);
-        vkCmdDispatch(context->command, groups, 1, 1);
+        vkCmdDispatch(command, groups, 1, 1);
         issued += groups;
-    }
-}
-
-
-/* Records the contiguous cell-list build (count, exclusive scan, fill) for
- * the atoms currently in the device buffer; the caller has already
- * bound the descriptor set. Ends with the grid visible to compute. */
-template <typename Real>
-void record_cell_list_build(fastsasa_vk_context *context,
-                            const ParametersT<Real> &parameters,
-                            uint32_t atom_count,
-                            uint64_t cell_count,
-                            bool use_fp64,
-                            bool gather_shadow)
-{
-    VkMemoryBarrier compute_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    compute_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    compute_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-
-    vkCmdFillBuffer(context->command, context->cell_counts.handle, 0,
-                    sizeof(int32_t) * cell_count, 0u);
-    VkMemoryBarrier transfer_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    transfer_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT |
-                                     VK_ACCESS_TRANSFER_READ_BIT;
-    transfer_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
-                                     VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                         &transfer_barrier, 0, nullptr, 0, nullptr);
-
-    vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      use_fp64 ? context->count_fp64_pipeline : context->count_pipeline);
-    vkCmdBindDescriptorSets(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            context->pipeline_layout, 0, 1,
-                            &context->descriptor_set, 0, nullptr);
-    dispatch_chunked(context, parameters,
-                     (atom_count + kBinThreads - 1u) / kBinThreads, kBinThreads);
-    vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                         &compute_barrier, 0, nullptr, 0, nullptr);
-
-    vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      context->scan_pipeline);
-    dispatch_chunked(context, parameters, 1u, 1u);
-    vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                         &compute_barrier, 0, nullptr, 0, nullptr);
-
-    vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      use_fp64 ? context->fill_fp64_pipeline : context->fill_pipeline);
-    dispatch_chunked(context, parameters,
-                     (atom_count + kBinThreads - 1u) / kBinThreads, kBinThreads);
-    vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                         &compute_barrier, 0, nullptr, 0, nullptr);
-    if (gather_shadow) {
-        vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          use_fp64 ? context->gather_fp64_pipeline : context->gather_pipeline);
-        dispatch_chunked(context, parameters,
-                         (atom_count + kBinThreads - 1u) / kBinThreads, kBinThreads);
-        vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                             &compute_barrier, 0, nullptr, 0, nullptr);
     }
 }
 
@@ -521,6 +565,7 @@ void ensure_buffer(fastsasa_vk_context *context,
     info.size = bytes;
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ++context->buffers_created;
     check(vkCreateBuffer(context->device, &info, nullptr, &buffer->handle),
           "vkCreateBuffer");
     VkMemoryRequirements requirements{};
@@ -540,42 +585,6 @@ void ensure_buffer(fastsasa_vk_context *context,
               "vkMapMemory");
     }
     buffer->capacity = bytes;
-}
-
-VkShaderModule make_shader(fastsasa_vk_context *context,
-                           const unsigned char *bytes,
-                           size_t byte_count)
-{
-    if (bytes == nullptr || byte_count == 0 || byte_count % 4 != 0) {
-        throw std::runtime_error("invalid embedded SPIR-V shader");
-    }
-    /* The xxd-generated byte arrays carry no alignment guarantee, while
-     * VkShaderModuleCreateInfo::pCode must be 4-byte aligned. */
-    std::vector<uint32_t> words(byte_count / 4);
-    std::memcpy(words.data(), bytes, byte_count);
-    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    info.codeSize = byte_count;
-    info.pCode = words.data();
-    VkShaderModule module = VK_NULL_HANDLE;
-    check(vkCreateShaderModule(context->device, &info, nullptr, &module),
-          "vkCreateShaderModule");
-    return module;
-}
-
-VkPipeline make_pipeline(fastsasa_vk_context *context, VkShaderModule shader)
-{
-    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = shader;
-    stage.pName = "main";
-    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    info.stage = stage;
-    info.layout = context->pipeline_layout;
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    check(vkCreateComputePipelines(context->device, VK_NULL_HANDLE, 1, &info,
-                                   nullptr, &pipeline),
-          "vkCreateComputePipelines");
-    return pipeline;
 }
 
 bool instance_extension_available(const char *name)
@@ -647,18 +656,10 @@ void initialize(fastsasa_vk_context *context, int device_index)
                                context->properties.limits.maxComputeWorkGroupInvocations >= 256u &&
                                context->properties.limits.maxComputeWorkGroupSize[0] >= 256u;
     }
-    {
-        const VkSubgroupFeatureFlags needed = VK_SUBGROUP_FEATURE_BASIC_BIT |
-                                              VK_SUBGROUP_FEATURE_VOTE_BIT |
-                                              VK_SUBGROUP_FEATURE_BALLOT_BIT;
-        context->mask_sr = (subgroup.supportedOperations & needed) == needed &&
-                           (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
-                           subgroup.subgroupSize >= 4u &&
-                           context->properties.limits.maxComputeWorkGroupInvocations >= 64u;
-        if (const char *value = std::getenv("FASTSASA_VK_SR_KERNEL")) {
-            if (std::strcmp(value, "reference") == 0) context->mask_sr = false;
-        }
+    if (const char *value = std::getenv("FASTSASA_VK_SR_KERNEL")) {
+        if (std::strcmp(value, "reference") == 0) context->mask_sr = false;
     }
+    vkGetPhysicalDeviceMemoryProperties(context->physical, &context->memory);
     if (context->properties.limits.maxPushConstantsSize < sizeof(ParametersT<double>) ||
         context->properties.limits.maxComputeWorkGroupInvocations < kBinThreads ||
         context->properties.limits.maxComputeWorkGroupSize[0] < kBinThreads) {
@@ -679,8 +680,8 @@ void initialize(fastsasa_vk_context *context, int device_index)
           "vkCreateDevice");
     vkGetDeviceQueue(context->device, context->queue_family, 0, &context->queue);
 
-    VkDescriptorSetLayoutBinding bindings[13]{};
-    for (uint32_t i = 0; i < 13; ++i) {
+    VkDescriptorSetLayoutBinding bindings[kVkBindings]{};
+    for (uint32_t i = 0; i < kVkBindings; ++i) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1;
@@ -688,7 +689,7 @@ void initialize(fastsasa_vk_context *context, int device_index)
     }
     VkDescriptorSetLayoutCreateInfo descriptor_info{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    descriptor_info.bindingCount = 13;
+    descriptor_info.bindingCount = kVkBindings;
     descriptor_info.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(context->device, &descriptor_info, nullptr,
                                       &context->descriptor_layout),
@@ -705,194 +706,462 @@ void initialize(fastsasa_vk_context *context, int device_index)
                                  &context->pipeline_layout),
           "vkCreatePipelineLayout");
 
-    context->count_shader = make_shader(context, fastsasa_vk_cell_count_spv,
-                                        fastsasa_vk_cell_count_spv_len);
-    context->scan_shader = make_shader(context, fastsasa_vk_cell_scan_spv,
-                                       fastsasa_vk_cell_scan_spv_len);
-    context->fill_shader = make_shader(context, fastsasa_vk_cell_fill_spv,
-                                       fastsasa_vk_cell_fill_spv_len);
-    context->gather_shader = make_shader(context, fastsasa_vk_cell_gather_spv,
-                                         fastsasa_vk_cell_gather_spv_len);
-    context->sr32_shader = make_shader(context, fastsasa_vk_sr_cell_list_32_spv,
-                                       fastsasa_vk_sr_cell_list_32_spv_len);
-    context->sr64_shader = make_shader(context, fastsasa_vk_sr_cell_list_64_spv,
-                                       fastsasa_vk_sr_cell_list_64_spv_len);
-    if (context->subgroup_sr) {
-        context->sr_sg_shader = make_shader(context, fastsasa_vk_sr_cell_list_sg_spv,
-                                            fastsasa_vk_sr_cell_list_sg_spv_len);
-    }
-    context->lr_shader = make_shader(context, fastsasa_vk_lee_richards_cell_spv,
-                                     fastsasa_vk_lee_richards_cell_spv_len);
-    context->lr_reduce_shader = make_shader(context, fastsasa_vk_lee_richards_reduce_spv,
-                                            fastsasa_vk_lee_richards_reduce_spv_len);
-    context->count_pipeline = make_pipeline(context, context->count_shader);
-    context->scan_pipeline = make_pipeline(context, context->scan_shader);
-    context->fill_pipeline = make_pipeline(context, context->fill_shader);
-    context->gather_pipeline = make_pipeline(context, context->gather_shader);
-    context->sr32_pipeline = make_pipeline(context, context->sr32_shader);
-    context->sr64_pipeline = make_pipeline(context, context->sr64_shader);
-    if (context->mask_sr) {
-        const unsigned char *fp32_blobs[4] = {fastsasa_vk_sr_mask_fp32_w1_spv, fastsasa_vk_sr_mask_fp32_w2_spv,
-                                              fastsasa_vk_sr_mask_fp32_w3_spv, fastsasa_vk_sr_mask_fp32_w4_spv};
-        const unsigned int fp32_lens[4] = {fastsasa_vk_sr_mask_fp32_w1_spv_len, fastsasa_vk_sr_mask_fp32_w2_spv_len,
-                                           fastsasa_vk_sr_mask_fp32_w3_spv_len, fastsasa_vk_sr_mask_fp32_w4_spv_len};
-        for (int w = 0; w < 4; ++w) {
-            context->sr_mask_shader[0][w] = make_shader(context, fp32_blobs[w], fp32_lens[w]);
-            context->sr_mask_pipeline[0][w] = make_pipeline(context, context->sr_mask_shader[0][w]);
-        }
-    }
-    if (context->subgroup_sr) context->sr_sg_pipeline = make_pipeline(context, context->sr_sg_shader);
-    context->lr_pipeline = make_pipeline(context, context->lr_shader);
-    context->lr_reduce_pipeline = make_pipeline(context, context->lr_reduce_shader);
-    if (context->shader_float64) {
-        context->count_fp64_shader = make_shader(
-            context, fastsasa_vk_cell_count_fp64_spv,
-            fastsasa_vk_cell_count_fp64_spv_len);
-        context->fill_fp64_shader = make_shader(
-            context, fastsasa_vk_cell_fill_fp64_spv,
-            fastsasa_vk_cell_fill_fp64_spv_len);
-        context->gather_fp64_shader = make_shader(
-            context, fastsasa_vk_cell_gather_fp64_spv,
-            fastsasa_vk_cell_gather_fp64_spv_len);
-        context->sr_fp64_32_shader = make_shader(
-            context, fastsasa_vk_sr_cell_list_fp64_32_spv,
-            fastsasa_vk_sr_cell_list_fp64_32_spv_len);
-        context->sr_fp64_64_shader = make_shader(
-            context, fastsasa_vk_sr_cell_list_fp64_64_spv,
-            fastsasa_vk_sr_cell_list_fp64_64_spv_len);
-        if (context->subgroup_sr) {
-            context->sr_fp64_sg_shader = make_shader(
-                context, fastsasa_vk_sr_cell_list_fp64_sg_spv,
-                fastsasa_vk_sr_cell_list_fp64_sg_spv_len);
-        }
-        context->lr_fp64_shader = make_shader(
-            context, fastsasa_vk_lee_richards_cell_fp64_spv,
-            fastsasa_vk_lee_richards_cell_fp64_spv_len);
-        context->lr_reduce_fp64_shader = make_shader(
-            context, fastsasa_vk_lee_richards_reduce_fp64_spv,
-            fastsasa_vk_lee_richards_reduce_fp64_spv_len);
-        context->count_fp64_pipeline = make_pipeline(context, context->count_fp64_shader);
-        context->fill_fp64_pipeline = make_pipeline(context, context->fill_fp64_shader);
-        context->gather_fp64_pipeline = make_pipeline(context, context->gather_fp64_shader);
-        context->sr_fp64_32_pipeline = make_pipeline(context, context->sr_fp64_32_shader);
-        context->sr_fp64_64_pipeline = make_pipeline(context, context->sr_fp64_64_shader);
-        if (context->subgroup_sr) context->sr_fp64_sg_pipeline = make_pipeline(context, context->sr_fp64_sg_shader);
-        context->lr_fp64_pipeline = make_pipeline(context, context->lr_fp64_shader);
-        context->lr_reduce_fp64_pipeline = make_pipeline(
-            context, context->lr_reduce_fp64_shader);
-        context->sr_exposed_points_fp64_shader = make_shader(
-            context, fastsasa_vk_sr_exposed_points_fp64_64_spv,
-            fastsasa_vk_sr_exposed_points_fp64_64_spv_len);
-        if (context->mask_sr) {
-            const unsigned char *fp64_blobs[4] = {fastsasa_vk_sr_mask_fp64_w1_spv, fastsasa_vk_sr_mask_fp64_w2_spv,
-                                                  fastsasa_vk_sr_mask_fp64_w3_spv, fastsasa_vk_sr_mask_fp64_w4_spv};
-            const unsigned int fp64_lens[4] = {fastsasa_vk_sr_mask_fp64_w1_spv_len, fastsasa_vk_sr_mask_fp64_w2_spv_len,
-                                               fastsasa_vk_sr_mask_fp64_w3_spv_len, fastsasa_vk_sr_mask_fp64_w4_spv_len};
-            for (int w = 0; w < 4; ++w) {
-                context->sr_mask_shader[1][w] = make_shader(context, fp64_blobs[w], fp64_lens[w]);
-                context->sr_mask_pipeline[1][w] = make_pipeline(context, context->sr_mask_shader[1][w]);
-            }
-        }
-        context->sr_exposed_points_fp64_pipeline = make_pipeline(
-            context, context->sr_exposed_points_fp64_shader);
-    }
-
-    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 13};
+    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kVkBindings * kVkLanes};
     VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pool_info.maxSets = 1;
+    pool_info.maxSets = kVkLanes;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &pool_size;
     check(vkCreateDescriptorPool(context->device, &pool_info, nullptr,
                                  &context->descriptor_pool),
           "vkCreateDescriptorPool");
-    VkDescriptorSetAllocateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    set_info.descriptorPool = context->descriptor_pool;
-    set_info.descriptorSetCount = 1;
-    set_info.pSetLayouts = &context->descriptor_layout;
-    check(vkAllocateDescriptorSets(context->device, &set_info,
-                                   &context->descriptor_set),
-          "vkAllocateDescriptorSets");
-
     VkCommandPoolCreateInfo command_pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     command_pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     command_pool_info.queueFamilyIndex = context->queue_family;
     check(vkCreateCommandPool(context->device, &command_pool_info, nullptr,
                               &context->command_pool),
           "vkCreateCommandPool");
-    VkCommandBufferAllocateInfo command_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    command_info.commandPool = context->command_pool;
-    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    command_info.commandBufferCount = 1;
-    check(vkAllocateCommandBuffers(context->device, &command_info, &context->command),
-          "vkAllocateCommandBuffers");
+    for (fastsasa_vk_context::Lane &lane : context->lanes) {
+        VkDescriptorSetAllocateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        set_info.descriptorPool = context->descriptor_pool;
+        set_info.descriptorSetCount = 1;
+        set_info.pSetLayouts = &context->descriptor_layout;
+        check(vkAllocateDescriptorSets(context->device, &set_info, &lane.set), "vkAllocateDescriptorSets");
+        VkCommandBufferAllocateInfo command_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        command_info.commandPool = context->command_pool;
+        command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        command_info.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(context->device, &command_info, &lane.command), "vkAllocateCommandBuffers");
+        VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(vkCreateFence(context->device, &fence_info, nullptr, &lane.fence), "vkCreateFence");
+    }
 }
 
-void update_descriptors(fastsasa_vk_context *context)
+struct ProgramCode {
+    const unsigned char *bytes;
+    unsigned int length;
+};
+
+ProgramCode program_code(int program)
 {
-    Buffer *buffers[13] = {&context->atoms, &context->points, &context->heads,
-                           &context->next, &context->centers, &context->areas,
-                           &context->atoms_shadow, &context->cell_counts,
-                           &context->atoms_shadow_sorted,
-                           &context->mask_params, &context->mask_table,
-                           &context->mask_pending, &context->mask_pending_slot};
-    /* The mask buffers exist only once a mask dispatch has needed them;
-     * bind a shared placeholder until then (the real buffers are created
-     * with their own memory types later, so they must not be pre-made here). */
-    for (uint32_t i = 9; i < 13; ++i) {
-        if (buffers[i]->handle == VK_NULL_HANDLE) {
-            ensure_buffer(context, &context->placeholder, 16,
-                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            buffers[i] = &context->placeholder;
+    static const unsigned char *const mask_bytes[2][kVkMaskMaxWords] = {
+        FASTSASA_VK_MASK_BLOBS(fp32), FASTSASA_VK_MASK_BLOBS(fp64)};
+    static const unsigned int mask_lengths[2][kVkMaskMaxWords] = {
+        FASTSASA_VK_MASK_LENS(fp32), FASTSASA_VK_MASK_LENS(fp64)};
+    if (program >= kProgramMask) {
+        const int index = program - kProgramMask;
+        const int fp64 = index / kVkMaskMaxWords == kSrFp64 ? 1 : 0;
+        return {mask_bytes[fp64][index % kVkMaskMaxWords], mask_lengths[fp64][index % kVkMaskMaxWords]};
+    }
+    if (program >= kProgramReference) {
+        const int index = program - kProgramReference;
+        const bool fp64 = index / 3 == kSrFp64;
+        switch (index % 3) {
+        case 0:
+            return fp64 ? ProgramCode{fastsasa_vk_sr_cell_list_fp64_32_spv, fastsasa_vk_sr_cell_list_fp64_32_spv_len}
+                        : ProgramCode{fastsasa_vk_sr_cell_list_32_spv, fastsasa_vk_sr_cell_list_32_spv_len};
+        case 1:
+            return fp64 ? ProgramCode{fastsasa_vk_sr_cell_list_fp64_64_spv, fastsasa_vk_sr_cell_list_fp64_64_spv_len}
+                        : ProgramCode{fastsasa_vk_sr_cell_list_64_spv, fastsasa_vk_sr_cell_list_64_spv_len};
+        default:
+            return fp64 ? ProgramCode{fastsasa_vk_sr_cell_list_fp64_sg_spv, fastsasa_vk_sr_cell_list_fp64_sg_spv_len}
+                        : ProgramCode{fastsasa_vk_sr_cell_list_sg_spv, fastsasa_vk_sr_cell_list_sg_spv_len};
         }
     }
-    VkDescriptorBufferInfo infos[13]{};
-    VkWriteDescriptorSet writes[13]{};
-    for (uint32_t i = 0; i < 13; ++i) {
+    switch (program) {
+    case kProgramCount32: return {fastsasa_vk_cell_count_spv, fastsasa_vk_cell_count_spv_len};
+    case kProgramCount64: return {fastsasa_vk_cell_count_fp64_spv, fastsasa_vk_cell_count_fp64_spv_len};
+    case kProgramFill32: return {fastsasa_vk_cell_fill_spv, fastsasa_vk_cell_fill_spv_len};
+    case kProgramFill64: return {fastsasa_vk_cell_fill_fp64_spv, fastsasa_vk_cell_fill_fp64_spv_len};
+    case kProgramWiden32: return {fastsasa_vk_widen_spv, fastsasa_vk_widen_spv_len};
+    case kProgramWiden64: return {fastsasa_vk_widen_fp64_spv, fastsasa_vk_widen_fp64_spv_len};
+    case kProgramScan: return {fastsasa_vk_cell_scan_spv, fastsasa_vk_cell_scan_spv_len};
+    case kProgramLr32: return {fastsasa_vk_lee_richards_cell_spv, fastsasa_vk_lee_richards_cell_spv_len};
+    case kProgramLr64: return {fastsasa_vk_lee_richards_cell_fp64_spv, fastsasa_vk_lee_richards_cell_fp64_spv_len};
+    case kProgramLrReduce32: return {fastsasa_vk_lee_richards_reduce_spv, fastsasa_vk_lee_richards_reduce_spv_len};
+    case kProgramLrReduce64:
+        return {fastsasa_vk_lee_richards_reduce_fp64_spv, fastsasa_vk_lee_richards_reduce_fp64_spv_len};
+    default: return {fastsasa_vk_sr_exposed_points_fp64_64_spv, fastsasa_vk_sr_exposed_points_fp64_64_spv_len};
+    }
+}
+
+/* The pipeline of a program, compiled on first use. */
+VkPipeline pipeline(fastsasa_vk_context *context, int program)
+{
+    if (context->pipelines[program] != VK_NULL_HANDLE) return context->pipelines[program];
+
+    const ProgramCode code = program_code(program);
+    if (code.bytes == nullptr || code.length == 0 || code.length % 4 != 0) {
+        throw std::runtime_error("invalid embedded SPIR-V shader");
+    }
+    /* The generated byte arrays carry no alignment guarantee, while
+     * VkShaderModuleCreateInfo::pCode must be 4-byte aligned. */
+    std::vector<uint32_t> words(code.length / 4);
+    std::memcpy(words.data(), code.bytes, code.length);
+    VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    module_info.codeSize = code.length;
+    module_info.pCode = words.data();
+    VkShaderModule module = VK_NULL_HANDLE;
+    check(vkCreateShaderModule(context->device, &module_info, nullptr, &module), "vkCreateShaderModule");
+
+    /* Specialization constants; a shader without one ignores it.
+     * 0: certified mode of the FP32 SR shaders.
+     * 1: PLACE_FP32 of the FP64 reference shader. Off on AMD, where the
+     *    other form measured faster (Radeon iGPU against RTX 3060). */
+    const bool certified =
+        program >= kProgramMask ? (program - kProgramMask) / kVkMaskMaxWords == kSrCertified
+                                : program >= kProgramReference && (program - kProgramReference) / 3 == kSrCertified;
+    constexpr uint32_t kVendorAmd = 0x1002u;
+    const VkBool32 constants[2] = {certified ? VK_TRUE : VK_FALSE,
+                                   context->properties.vendorID != kVendorAmd ? VK_TRUE : VK_FALSE};
+    const VkSpecializationMapEntry entries[2] = {{0, 0, sizeof(VkBool32)},
+                                                 {1, sizeof(VkBool32), sizeof(VkBool32)}};
+    const VkSpecializationInfo specialization{2, entries, sizeof(constants), constants};
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = module;
+    info.stage.pName = "main";
+    info.stage.pSpecializationInfo = &specialization;
+    info.layout = context->pipeline_layout;
+    const VkResult created = vkCreateComputePipelines(context->device, VK_NULL_HANDLE, 1, &info, nullptr,
+                                                      &context->pipelines[program]);
+    vkDestroyShaderModule(context->device, module, nullptr);
+    if (created != VK_SUCCESS) context->pipelines[program] = VK_NULL_HANDLE;
+    check(created, "vkCreateComputePipelines");
+    return context->pipelines[program];
+}
+
+using Lane = fastsasa_vk_context::Lane;
+
+void bind_program(fastsasa_vk_context *context, const Lane &lane, int program)
+{
+    vkCmdBindPipeline(lane.command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline(context, program));
+}
+
+/* Records the contiguous cell-list build (count, exclusive scan, fill) for
+ * the atoms in the lane's device buffer; the caller has bound the descriptor
+ * set and made the atoms visible to compute. Ends with the grid and the
+ * cell-ordered float records visible to compute. */
+template <typename Real>
+void record_cell_list_build(fastsasa_vk_context *context,
+                            Lane &lane,
+                            const ParametersT<Real> &parameters)
+{
+    const bool use_fp64 = std::is_same<Real, double>::value;
+    const uint64_t groups = (static_cast<uint64_t>(parameters.atom_count) + kBinThreads - 1u) / kBinThreads;
+
+    bind_program(context, lane, use_fp64 ? kProgramCount64 : kProgramCount32);
+    dispatch_chunked(context, lane.command, parameters, groups, kBinThreads);
+    record_stage_barrier(lane.command);
+    bind_program(context, lane, kProgramScan);
+    dispatch_chunked(context, lane.command, parameters, 1u, 1u);
+    record_stage_barrier(lane.command);
+    bind_program(context, lane, use_fp64 ? kProgramFill64 : kProgramFill32);
+    dispatch_chunked(context, lane.command, parameters, groups, kBinThreads);
+    record_stage_barrier(lane.command);
+}
+
+/* The fill pass counts every cell back down to zero, so the counts need
+ * clearing only in a new buffer or after a launch that may not have
+ * finished; finish_counts() vouches for a completed one. */
+void record_counts_clear(Lane &lane)
+{
+    if (!lane.cell_counts.zeroed) {
+        vkCmdFillBuffer(lane.command, lane.cell_counts.handle, 0, VK_WHOLE_SIZE, 0u);
+    }
+    lane.cell_counts.zeroed = false;
+}
+
+void finish_counts(Lane &lane)
+{
+    lane.cell_counts.zeroed = true;
+}
+
+constexpr VkBufferUsageFlags kStorage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+constexpr VkBufferUsageFlags kUpload = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+constexpr VkBufferUsageFlags kReadback = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+constexpr VkMemoryPropertyFlags kDeviceMemory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+constexpr VkMemoryPropertyFlags kHostMemory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+/* Binds a lane's buffers and the shared ones; points (binding 1) and output
+ * (binding 5) differ between the calculations. The lane must be idle. */
+void write_descriptor_set(fastsasa_vk_context *context, const Lane &lane, const Buffer &points, const Buffer &output)
+{
+    const Buffer *buffers[kVkBindings] = {
+        &lane.atoms, &points, &lane.heads, &lane.next, &context->centers, &output, &lane.origins,
+        &lane.cell_counts, &lane.atoms_shadow_sorted, &context->mask_params, &context->mask_table,
+        &lane.mask_pending, &lane.mask_pending_slot, &lane.coords, &context->atom_radii, &context->shadow_r2};
+    VkDescriptorBufferInfo infos[kVkBindings]{};
+    VkWriteDescriptorSet writes[kVkBindings]{};
+    for (uint32_t i = 0; i < kVkBindings; ++i) {
+        /* Buffers this calculation has no use for need not exist. */
+        if (buffers[i]->handle == VK_NULL_HANDLE) {
+            ensure_buffer(context, &context->placeholder, 16, kStorage, kDeviceMemory);
+            buffers[i] = &context->placeholder;
+        }
         infos[i] = {buffers[i]->handle, 0, buffers[i]->capacity};
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = context->descriptor_set;
+        writes[i].dstSet = lane.set;
         writes[i].dstBinding = i;
         writes[i].descriptorCount = 1;
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = &infos[i];
     }
-    vkUpdateDescriptorSets(context->device, 13, writes, 0, nullptr);
+    vkUpdateDescriptorSets(context->device, kVkBindings, writes, 0, nullptr);
 }
 
+void begin_commands(const fastsasa_vk_context *context, const Lane &lane)
+{
+    check(vkResetCommandBuffer(lane.command, 0), "vkResetCommandBuffer");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(lane.command, &begin), "vkBeginCommandBuffer");
+    vkCmdBindDescriptorSets(lane.command, VK_PIPELINE_BIND_POINT_COMPUTE, context->pipeline_layout, 0, 1,
+                            &lane.set, 0, nullptr);
+}
 
-/* Mask-shader resources: the direction table (staged here, copied inside
- * the next dispatch), the parameter block, and per-invocation parking
- * space. Must run before update_descriptors() for every SR dispatch: it
- * decides whether the dispatch uses the mask shaders (mask_sr_ready).
- *
- * One invocation per centre needs enough centres in flight to hide the
- * serial neighbour walk, so small selections stay on the point-parallel
- * reference shaders. Preparing the table costs several milliseconds per
- * context, so the mask shaders also wait until the context has dispatched
- * enough centre-frames to pay for it, unless the table is already resident.
- * FASTSASA_VK_SR_KERNEL=mask forces them whenever they are available. */
+void submit_commands(fastsasa_vk_context *context, Lane &lane)
+{
+    check(vkEndCommandBuffer(lane.command), "vkEndCommandBuffer");
+    check(vkResetFences(context->device, 1, &lane.fence), "vkResetFences");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &lane.command;
+    check(vkQueueSubmit(context->queue, 1, &submit, lane.fence), "vkQueueSubmit");
+    lane.in_flight = true;
+}
+
+void wait_for_lane(fastsasa_vk_context *context, Lane &lane)
+{
+    check(vkWaitForFences(context->device, 1, &lane.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    lane.in_flight = false;
+}
+
+/* After an error: nothing may stay in flight, and nothing a launch was to
+ * leave on the device can be relied on. */
+void abandon_launches(fastsasa_vk_context *context)
+{
+    vkDeviceWaitIdle(context->device);
+    for (Lane &lane : context->lanes) {
+        lane.in_flight = false;
+        lane.cell_counts.zeroed = false;
+    }
+    context->mask_table_n_points = 0;
+    context->mask_table_upload_bytes = 0;
+}
+
+/* Copies a launch's output to host-visible memory at the end of its
+ * commands, and marks the readback buffer unwritten. */
+void record_readback(const Lane &lane, const Buffer &output, Buffer *staging, VkDeviceSize bytes)
+{
+    record_barrier(lane.command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferCopy copy{0, 0, bytes};
+    vkCmdCopyBuffer(lane.command, output.handle, staging->handle, 1, &copy);
+    record_barrier(lane.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    poison_readback(staging, bytes);
+}
+
+/* Cell buffers for a launch. Frames of a trajectory change their grids a
+ * little, so growth leaves headroom. */
+void ensure_cell_buffers(fastsasa_vk_context *context, Lane &lane, uint64_t cell_count, uint64_t atom_count)
+{
+    const VkDeviceSize bytes = sizeof(int32_t) * (cell_count + 1u);
+    const VkDeviceSize limit = context->properties.limits.maxStorageBufferRange;
+    const VkDeviceSize roomy = std::max(bytes, std::min<VkDeviceSize>(bytes + bytes / 4u, limit / 4u * 4u));
+    check_storage_range(context, bytes, "cell buffer");
+    check_storage_range(context, sizeof(Vec4T<float>) * atom_count, "cell-ordered atom buffer");
+    if (lane.cell_counts.capacity < bytes) ensure_buffer(context, &lane.cell_counts, roomy, kUpload, kDeviceMemory);
+    if (lane.heads.capacity < bytes) ensure_buffer(context, &lane.heads, roomy, kStorage, kDeviceMemory);
+    ensure_buffer(context, &lane.next, sizeof(int32_t) * atom_count, kStorage, kDeviceMemory);
+    ensure_buffer(context, &lane.atoms_shadow_sorted, sizeof(Vec4T<float>) * atom_count, kStorage, kDeviceMemory);
+}
+
+/* Inputs every launch of a call shares, staged in one buffer: sphere points
+ * (none for Lee-Richards), centre list, and one frame's radii as the shaders
+ * take them, with the expanded radii squared in double and rounded once. */
+struct SharedLayout {
+    VkDeviceSize points, centers, radii, r2, end;
+};
+
+template <typename Real>
+SharedLayout stage_shared(fastsasa_vk_context *context,
+                          const double *sphere_xyz,
+                          uint32_t point_count,
+                          const std::vector<uint32_t> &centers,
+                          const double *radii,
+                          uint32_t atom_count,
+                          double probe_radius,
+                          bool expand_radii)
+{
+    SharedLayout layout{};
+    layout.points = 0;
+    layout.radii = sphere_xyz != nullptr ? sizeof(Vec4T<Real>) * static_cast<VkDeviceSize>(point_count) : 0u;
+    layout.centers = layout.radii + sizeof(Real) * static_cast<VkDeviceSize>(atom_count);
+    layout.r2 = layout.centers + sizeof(uint32_t) * static_cast<VkDeviceSize>(centers.size());
+    layout.end = layout.r2 + sizeof(float) * static_cast<VkDeviceSize>(atom_count);
+    check_storage_range(context, layout.end, "shared input buffer");
+    ensure_buffer(context, &context->staging_shared, layout.end, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, kHostMemory);
+    if (sphere_xyz != nullptr) ensure_buffer(context, &context->points, layout.radii, kUpload, kDeviceMemory);
+    ensure_buffer(context, &context->centers, layout.r2 - layout.centers, kUpload, kDeviceMemory);
+    ensure_buffer(context, &context->atom_radii, layout.centers - layout.radii, kUpload, kDeviceMemory);
+    ensure_buffer(context, &context->shadow_r2, layout.end - layout.r2, kUpload, kDeviceMemory);
+
+    char *const base = static_cast<char *>(context->staging_shared.mapped);
+    if (sphere_xyz != nullptr) {
+        Vec4T<Real> *const points = reinterpret_cast<Vec4T<Real> *>(base);
+        for (uint32_t i = 0; i < point_count; ++i) {
+            points[i] = {static_cast<Real>(sphere_xyz[3u * i]), static_cast<Real>(sphere_xyz[3u * i + 1u]),
+                         static_cast<Real>(sphere_xyz[3u * i + 2u]), Real(0)};
+        }
+    }
+    Real *const radii_out = reinterpret_cast<Real *>(base + layout.radii);
+    float *const r2_out = reinterpret_cast<float *>(base + layout.r2);
+    for (uint32_t atom = 0; atom < atom_count; ++atom) {
+        const double expanded = radii[atom] + probe_radius;
+        radii_out[atom] = static_cast<Real>(expand_radii ? expanded : radii[atom]);
+        r2_out[atom] = static_cast<float>(expanded * expanded);
+    }
+    std::memcpy(base + layout.centers, centers.data(), sizeof(uint32_t) * centers.size());
+    return layout;
+}
+
+/* Records the shared uploads, and the mask parameters and table, in a
+ * call's first launch. The transfer-to-compute barrier that follows them
+ * there also covers the later launches on the same queue. */
+void record_shared_uploads(fastsasa_vk_context *context, const Lane &lane, const SharedLayout &layout)
+{
+    const VkBuffer source = context->staging_shared.handle;
+    const VkBufferCopy points{layout.points, 0, layout.radii};
+    const VkBufferCopy radii{layout.radii, 0, layout.centers - layout.radii};
+    const VkBufferCopy centers{layout.centers, 0, layout.r2 - layout.centers};
+    const VkBufferCopy r2{layout.r2, 0, layout.end - layout.r2};
+    if (points.size > 0) vkCmdCopyBuffer(lane.command, source, context->points.handle, 1, &points);
+    vkCmdCopyBuffer(lane.command, source, context->atom_radii.handle, 1, &radii);
+    vkCmdCopyBuffer(lane.command, source, context->centers.handle, 1, &centers);
+    vkCmdCopyBuffer(lane.command, source, context->shadow_r2.handle, 1, &r2);
+    if (context->mask_params.handle != VK_NULL_HANDLE) {
+        vkCmdUpdateBuffer(lane.command, context->mask_params.handle, 0, sizeof(context->mask_params_value),
+                          &context->mask_params_value);
+    }
+    if (context->mask_table_upload_bytes > 0) {
+        const VkBufferCopy table{0, 0, context->mask_table_upload_bytes};
+        vkCmdCopyBuffer(lane.command, context->staging_mask_table.handle, context->mask_table.handle, 1, &table);
+        context->mask_table_upload_bytes = 0;
+    }
+}
+
+std::vector<uint32_t> center_list(const uint32_t *requested, uint32_t center_count, uint32_t atom_count)
+{
+    std::vector<uint32_t> centers(center_count);
+    for (uint32_t i = 0; i < center_count; ++i) {
+        centers[i] = requested == nullptr ? i : requested[i];
+        if (centers[i] >= atom_count) throw std::runtime_error("center index is outside atom array");
+    }
+    return centers;
+}
+
+/* Number of cells of the given size along one axis of a frame's box. */
+uint32_t grid_dimension(double minimum, double maximum, double cell_size)
+{
+    const double cells = std::floor((maximum - minimum) / cell_size) + 1.0;
+    if (!(cells >= 1.0) || cells > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("invalid cell-grid dimension");
+    }
+    return static_cast<uint32_t>(cells);
+}
+
+uint64_t grid_cells(const uint32_t dims[3])
+{
+    /* checked in two steps: the full product can wrap */
+    const uint64_t layer = static_cast<uint64_t>(dims[0]) * dims[1];
+    if (layer > kMaxCells || layer * dims[2] > kMaxCells) {
+        throw std::runtime_error("cell grid is too large; unwrap or filter sparse coordinates");
+    }
+    return layer * dims[2];
+}
+
+/* Mask shaders or the point-parallel reference shaders? One mask invocation
+ * per centre needs enough centres in flight to hide the serial neighbour
+ * walk, so small launches stay on the reference shaders. Preparing the
+ * table costs several milliseconds per context, so the mask shaders also
+ * wait until the context has dispatched enough centre-frames to pay for it,
+ * unless the table is already resident. Every remaining launch goes to the
+ * family measured faster on this device (choose_mask_shader); both give the
+ * same result in each mode, bit for bit.
+ * FASTSASA_VK_SR_KERNEL=mask forces the mask shaders whenever they can run. */
 bool mask_tuning_enabled()
 {
     const char *value = std::getenv("FASTSASA_VK_MASK_TUNE");
     return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
 }
 
-/* Whether this dispatch should use the mask shaders, and whether it is a
- * timed trial (context->mask_trial). Only FP64 is tuned: there the two
- * shader families are bit-identical, so a timing-based choice can never
- * change a result. The FP32 families round differently in the last digits,
- * so FP32 keeps the fixed, reproducible rule (mask above the gates, where it
- * was faster on every device measured). */
-bool mask_tuning_choose(fastsasa_vk_context *context,
-                        bool use_fp64,
-                        uint32_t point_count,
-                        uint32_t center_count)
+bool mask_shader_forced()
 {
-    if (!use_fp64) return true;
+    const char *value = std::getenv("FASTSASA_VK_SR_KERNEL");
+    return value != nullptr && std::strcmp(value, "mask") == 0;
+}
+
+/* Whether the calling run's launches may use the mask shaders; if so, their
+ * parameters are set and the direction table is on the device or staged for
+ * the run's first launch. */
+bool prepare_mask_resources(fastsasa_vk_context *context,
+                            uint32_t point_count,
+                            const double *sphere_xyz,
+                            uint32_t launch_centers,
+                            uint64_t total_centers,
+                            bool cell_order)
+{
+    if (!context->mask_sr || point_count > 64u * kVkMaskMaxWords) return false;
+    const bool same_points =
+        context->mask_table.handle != VK_NULL_HANDLE &&
+        context->mask_table_n_points == static_cast<int>(point_count) &&
+        context->mask_table_points.size() == 3u * point_count &&
+        std::memcmp(context->mask_table_points.data(), sphere_xyz, sizeof(double) * 3u * point_count) == 0;
+    context->mask_work += total_centers * point_count;
+    if (!mask_shader_forced()) {
+        if (launch_centers < mask_min_centers()) return false;
+        if (!same_points && context->mask_work < kMaskMinWork) return false;
+    }
+    fastsasa_cpu_mask_table_view view{};
+    void *handle = fastsasa_cpu_mask_table_acquire(static_cast<int>(point_count), sphere_xyz, &view);
+    if (handle == nullptr) return false;
+    struct Release {
+        void *handle;
+        ~Release() { fastsasa_cpu_mask_table_release(handle); }
+    } release{handle};
+    context->mask_params_value = {static_cast<uint32_t>(view.resolution), static_cast<uint32_t>(view.threshold_bins),
+                                  static_cast<float>(view.max_delta + view.dot_pad), cell_order ? 1u : 0u,
+                                  static_cast<float>(view.dot_pad)};
+    ensure_buffer(context, &context->mask_params, sizeof(context->mask_params_value), kUpload, kDeviceMemory);
+    if (!same_points) {
+        const VkDeviceSize bytes = sizeof(uint64_t) * view.entry_count;
+        ensure_buffer(context, &context->staging_mask_table, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, kHostMemory);
+        ensure_buffer(context, &context->mask_table, bytes, kUpload, kDeviceMemory);
+        std::memcpy(context->staging_mask_table.mapped, view.entry, bytes);
+        /* Copied to the device by the run's first launch. */
+        context->mask_table_upload_bytes = bytes;
+        context->mask_table_n_points = static_cast<int>(point_count);
+        context->mask_table_points.assign(sphere_xyz, sphere_xyz + 3u * point_count);
+    }
+    return true;
+}
+
+/* Shader family for one launch. *trial is the mask_tuning index to report
+ * the launch's time to, or -1 when it is not a timed trial. */
+bool choose_mask_shader(fastsasa_vk_context *context,
+                        SrMode mode,
+                        uint32_t point_count,
+                        uint32_t launch_centers,
+                        int *trial)
+{
+    *trial = -1;
+    if (mask_shader_forced() || !mask_tuning_enabled()) return true;
     uint32_t octave = 0;
-    while ((center_count >> octave) > 1u) ++octave;
-    const uint32_t key = point_count | (octave << 9);
+    while ((launch_centers >> octave) > 1u) ++octave;
+    const uint32_t key = point_count | (octave << 11) | (static_cast<uint32_t>(mode) << 16);
     size_t index = 0;
     while (index < context->mask_tuning.size() && context->mask_tuning[index].key != key) ++index;
     if (index == context->mask_tuning.size()) {
@@ -901,113 +1170,32 @@ bool mask_tuning_choose(fastsasa_vk_context *context,
     }
     fastsasa_vk_context::MaskTuning &tuning = context->mask_tuning[index];
     if (tuning.decision >= 0) return tuning.decision == 1;
-    const int trial = tuning.trials++;
-    if (trial == 0) return true;          /* warm-up: table upload, first use */
-    context->mask_trial = static_cast<int>(index);
-    context->mask_trial_is_mask = trial % 2 == 0;
-    return context->mask_trial_is_mask;
+    ++tuning.trials;
+    *trial = static_cast<int>(index);
+    return tuning.trials % 2 == 1;
 }
 
-/* Records a timed trial; frame_count normalizes batched dispatches. */
-void mask_tuning_record(fastsasa_vk_context *context,
-                        double seconds,
-                        uint32_t frame_count)
+/* A launch that uploaded the table or runs on new buffers (warm false) also
+ * times the driver's first touch of that memory, which a large parking buffer
+ * makes longer than the kernel: it does not count and is repeated. */
+void record_mask_trial(fastsasa_vk_context *context, int trial, bool mask, bool warm, double seconds,
+                       uint32_t launch_centers)
 {
-    if (context->mask_trial < 0) return;
-    fastsasa_vk_context::MaskTuning &tuning = context->mask_tuning[static_cast<size_t>(context->mask_trial)];
-    const double per_frame = seconds / static_cast<double>(frame_count > 0u ? frame_count : 1u);
-    double &best = context->mask_trial_is_mask ? tuning.best_mask : tuning.best_reference;
-    if (best == 0.0 || per_frame < best) best = per_frame;
-    context->mask_trial = -1;
-    if (tuning.trials >= 3) tuning.decision = tuning.best_mask < tuning.best_reference ? 1 : 0;
-}
-
-bool prepare_mask_resources(fastsasa_vk_context *context,
-                            uint32_t point_count,
-                            const double *sphere_xyz,
-                            uint32_t center_count,
-                            uint32_t frame_count,
-                            bool cell_order,
-                            bool use_fp64)
-{
-    context->mask_sr_ready = false;
-    context->mask_trial = -1;
-    if (!context->mask_sr || point_count == 0u || point_count > 255u || sphere_xyz == nullptr) return false;
-    const bool same_points =
-        context->mask_table.handle != VK_NULL_HANDLE &&
-        context->mask_table_n_points == static_cast<int>(point_count) &&
-        context->mask_table_points.size() == 3u * point_count &&
-        std::memcmp(context->mask_table_points.data(), sphere_xyz, sizeof(double) * 3u * point_count) == 0;
-    const char *env = std::getenv("FASTSASA_VK_SR_KERNEL");
-    const bool forced = env != nullptr && std::strcmp(env, "mask") == 0;
-    context->mask_work += static_cast<uint64_t>(center_count) * frame_count;
-    if (!forced) {
-        if (center_count < mask_min_centers()) return false;
-        if (!same_points && context->mask_work < kMaskMinWork) return false;
-        if (mask_tuning_enabled() && !mask_tuning_choose(context, use_fp64, point_count, center_count)) {
-            return false;
-        }
+    fastsasa_vk_context::MaskTuning &tuning = context->mask_tuning[static_cast<size_t>(trial)];
+    if (!warm) {
+        --tuning.trials;
+        return;
     }
-    const uint32_t words = (point_count + 63u) / 64u;
-    const VkMemoryPropertyFlags device_memory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    const VkMemoryPropertyFlags host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    fastsasa_cpu_mask_table_view view{};
-    void *handle = fastsasa_cpu_mask_table_acquire(static_cast<int>(point_count), sphere_xyz, &view);
-    if (handle == nullptr) return false;
-    struct MaskParams { uint32_t resolution, tbins; float lim_pad; uint32_t cell_order; };
-    MaskParams params{static_cast<uint32_t>(view.resolution), static_cast<uint32_t>(view.threshold_bins),
-                      static_cast<float>(view.max_delta + view.dot_pad), cell_order ? 1u : 0u};
-    ensure_buffer(context, &context->mask_params, sizeof(MaskParams),
-                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_memory);
-    std::memcpy(context->mask_params.mapped, &params, sizeof(params));
-    ensure_buffer(context, &context->mask_pending, sizeof(uint64_t) * 32u * words * center_count,
-                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, device_memory);
-    ensure_buffer(context, &context->mask_pending_slot, sizeof(uint32_t) * 32u * center_count,
-                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, device_memory);
-    if (!same_points) {
-        const VkDeviceSize bytes = sizeof(uint64_t) * view.entry_count;
-        ensure_buffer(context, &context->staging_mask_table, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory);
-        ensure_buffer(context, &context->mask_table, bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        std::memcpy(context->staging_mask_table.mapped, view.entry, bytes);
-        /* Copied to the device inside the next dispatch's command buffer. */
-        context->mask_table_upload_bytes = bytes;
-        context->mask_table_n_points = static_cast<int>(point_count);
-        context->mask_table_points.assign(sphere_xyz, sphere_xyz + 3u * point_count);
-    }
-    fastsasa_cpu_mask_table_release(handle);
-    context->mask_sr_ready = true;
-    return true;
+    const double per_center = seconds / launch_centers;
+    double &best = mask ? tuning.best_mask : tuning.best_reference;
+    if (best == 0.0 || per_center < best) best = per_center;
+    if (tuning.trials >= 4) tuning.decision = tuning.best_mask < tuning.best_reference ? 1 : 0;
 }
 
-/* Records the pending mask-table upload, if any, at the start of a
- * dispatch; the cell-list build's transfer-to-compute barrier orders it
- * before the SR shaders. */
-void record_mask_table_upload(fastsasa_vk_context *context)
+/* Reference-shader variant for the device and point count: sets the context's
+ * workgroup size and atoms per workgroup and returns the variant. */
+int select_reference_variant(fastsasa_vk_context *context, uint32_t point_count)
 {
-    if (context->mask_table_upload_bytes == 0) return;
-    VkBufferCopy copy{0, 0, context->mask_table_upload_bytes};
-    vkCmdCopyBuffer(context->command, context->staging_mask_table.handle,
-                    context->mask_table.handle, 1, &copy);
-    context->mask_table_upload_bytes = 0;
-}
-
-VkPipeline select_sr_pipeline(fastsasa_vk_context *context,
-                              uint32_t point_count,
-                              bool use_fp64)
-{
-    context->mask_sr_active = false;
-    if (context->mask_sr_ready && context->mask_table.handle != VK_NULL_HANDLE) {
-        const uint32_t words = (point_count + 63u) / 64u;
-        VkPipeline pipeline = context->sr_mask_pipeline[use_fp64 ? 1 : 0][words - 1u];
-        if (pipeline != VK_NULL_HANDLE) {
-            context->mask_sr_active = true;
-            context->sr_workgroup_size = 64u;
-            context->sr_atoms_per_group = 64u;   /* one atom per invocation */
-            return pipeline;
-        }
-    }
     context->sr_workgroup_size =
         context->subgroup_size > 0 && context->subgroup_size <= 32 && point_count <= 32
             ? 32u
@@ -1024,16 +1212,625 @@ VkPipeline select_sr_pipeline(fastsasa_vk_context *context,
         if (std::strcmp(lanes, "sg") == 0 && context->subgroup_sr) subgroup_mode = true;
     }
     context->sr_atoms_per_group = subgroup_mode ? 256u / context->subgroup_size : 1u;
-    if (subgroup_mode) {
-        return use_fp64 ? context->sr_fp64_sg_pipeline : context->sr_sg_pipeline;
+    return subgroup_mode ? 2 : (context->sr_workgroup_size == 32u ? 0 : 1);
+}
+
+/*
+ * Margin on |point - neighbour|^2 - R_j^2 within which an FP32 test does not
+ * trust its own sign: the FP64 shaders then run the exact test, the certified
+ * ones leave the point to the host.
+ *
+ * Coordinates reach the device as floats of x - min, formed in double, so
+ * with u = 2^-24 and m = extent (at least two cells, so m >= 4 R for every
+ * expanded radius R, and every coordinate involved is below m), each axis of
+ * the offset point - c_j is off by at most
+ *     u m           rounding c_i's local coordinate
+ *   + 3 u R         rounding s and R_i, and their product   (<= 0.75 u m)
+ *   + u m           adding the two
+ *   + u m           rounding c_j's local coordinate
+ *   + u |offset|    the subtraction, |offset| <= 3 R        (<= 0.75 u m)
+ * < 5 u m =: e. The double arithmetic on both sides (forming x - min here,
+ * and the reference's own rounding on absolute coordinates up to a) adds at
+ * most 2^-50 a. An offset of length D then has a square that is off by at
+ * most 2 sqrt(3) D e + 3 e^2, plus 3 u D^2 for squaring and summing and
+ * u R_j^2 for the stored radius. The sign can only be wrong where D is
+ * within 2 sqrt(3) e of R_j, so D <= R + 4 e bounds the cases that matter.
+ * The last term below is twice what the roundings need.
+ */
+double certified_margin(double extent, double max_radius, double max_coordinate)
+{
+    const double e = 5.0 * FASTSASA_FLOAT_UNIT * extent + 8.8817841970012523e-16 * max_coordinate;
+    const double reach = max_radius + 4.0 * e;
+    return 1.001 * (2.0 * 1.7320508075688773 * reach * e + 3.0 * e * e + 8.0 * FASTSASA_FLOAT_UNIT * reach * reach);
+}
+
+/* Runs body over n independent pieces of a launch's host work, on the CPU
+ * pool when there is enough of it to repay waking the workers. */
+constexpr size_t kHostBlock = 32768;      /* atoms per piece of a large frame */
+void run_host_blocks(size_t n, size_t items, void (*body)(void *, int), void *job)
+{
+    if (items < 2u * 8192u) {
+        for (size_t i = 0; i < n; ++i) body(job, static_cast<int>(i));
+    } else {
+        fastsasa_cpu_parallel_for(static_cast<int>(n), body, job);
     }
-    if (use_fp64) {
-        return context->sr_workgroup_size == 32
-                   ? context->sr_fp64_32_pipeline
-                   : context->sr_fp64_64_pipeline;
+}
+
+struct Box {
+    double low[3], high[3];
+    bool finite, float_exact;
+};
+
+/* Packs a launch's frames into staging memory, block by block. */
+struct PackJob {
+    const double *xyz;                    /* the launch's first frame */
+    const double *radii;
+    size_t atom_count;                    /* per frame */
+    size_t blocks;                        /* per frame */
+    float *coords;                        /* float x, y, z, or ... */
+    void *records;                        /* ... full records (Vec4T<Real>), or neither */
+    Box *boxes;                           /* one per block */
+};
+
+/* Finds each block's bounds and writes its coordinates. An FP64 run takes
+ * the float form only where it is exact (float_exact). */
+template <typename Real>
+void pack_block(void *context, int index)
+{
+    const PackJob &job = *static_cast<const PackJob *>(context);
+    const size_t frame = static_cast<size_t>(index) / job.blocks;
+    const size_t begin = (static_cast<size_t>(index) % job.blocks) * kHostBlock;
+    const size_t end = std::min(job.atom_count, begin + kHostBlock);
+    const double *const xyz = job.xyz + 3u * frame * job.atom_count;
+    float *const coords = job.coords != nullptr ? job.coords + 3u * frame * job.atom_count : nullptr;
+    Vec4T<Real> *const records =
+        job.records != nullptr ? static_cast<Vec4T<Real> *>(job.records) + frame * job.atom_count : nullptr;
+    const Real infinity = std::numeric_limits<Real>::infinity();
+    Real low[3] = {infinity, infinity, infinity};
+    Real high[3] = {-infinity, -infinity, -infinity};
+    bool finite = true;
+    bool exact = true;
+
+    for (size_t atom = begin; atom < end; ++atom) {
+        for (size_t axis = 0; axis < 3u; ++axis) {
+            const double wide = xyz[3u * atom + axis];
+            const Real value = static_cast<Real>(wide);
+            finite = finite && std::isfinite(value);
+            low[axis] = std::min(low[axis], value);
+            high[axis] = std::max(high[axis], value);
+            if (coords != nullptr) {
+                const float narrow = static_cast<float>(wide);
+                exact = exact && static_cast<double>(narrow) == wide;
+                coords[3u * atom + axis] = narrow;
+            }
+        }
+        if (records != nullptr) {
+            records[atom] = {static_cast<Real>(xyz[3u * atom]), static_cast<Real>(xyz[3u * atom + 1u]),
+                             static_cast<Real>(xyz[3u * atom + 2u]), static_cast<Real>(job.radii[atom])};
+        }
     }
-    return context->sr_workgroup_size == 32 ? context->sr32_pipeline
-                                            : context->sr64_pipeline;
+    Box &box = job.boxes[index];
+    for (size_t axis = 0; axis < 3u; ++axis) {
+        box.low[axis] = low[axis];
+        box.high[axis] = high[axis];
+    }
+    box.finite = finite;
+    box.float_exact = exact;
+}
+
+/* Certified runs: box-local floats, shifted in double. */
+struct ShiftJob {
+    const double *xyz;
+    size_t atom_count;
+    size_t blocks;
+    const Box *frames;
+    float *coords;
+};
+
+void shift_block(void *context, int index)
+{
+    const ShiftJob &job = *static_cast<const ShiftJob *>(context);
+    const size_t frame = static_cast<size_t>(index) / job.blocks;
+    const size_t begin = (static_cast<size_t>(index) % job.blocks) * kHostBlock;
+    const size_t end = std::min(job.atom_count, begin + kHostBlock);
+    const double *const xyz = job.xyz + 3u * frame * job.atom_count;
+    const double *const low = job.frames[frame].low;
+    float *const coords = job.coords + 3u * frame * job.atom_count;
+
+    for (size_t atom = begin; atom < end; ++atom) {
+        for (size_t axis = 0; axis < 3u; ++axis) {
+            coords[3u * atom + axis] = static_cast<float>(xyz[3u * atom + axis] - low[axis]);
+        }
+    }
+}
+
+/* Turns a launch's exposed counts into areas, block by block. */
+struct AreaJob {
+    const uint32_t *counts;
+    const uint32_t *centers;
+    const double *radii;
+    double probe_radius;
+    double point_count;
+    size_t center_count;                  /* per frame */
+    size_t blocks;                        /* per frame */
+    double *sasa;
+    std::atomic<bool> unfinished;
+    std::atomic<uint32_t> uncertain;      /* centres left to the host */
+};
+
+void area_block(void *context, int index)
+{
+    AreaJob &job = *static_cast<AreaJob *>(context);
+    const size_t frame = static_cast<size_t>(index) / job.blocks;
+    const size_t begin = (static_cast<size_t>(index) % job.blocks) * kHostBlock;
+    const size_t end = std::min(job.center_count, begin + kHostBlock);
+    const uint32_t *const counts = job.counts + frame * job.center_count;
+    double *const sasa = job.sasa + frame * job.center_count;
+    uint32_t uncertain = 0;
+    bool unfinished = false;
+
+    for (size_t center = begin; center < end; ++center) {
+        const uint32_t count = counts[center];
+        unfinished = unfinished || count == UINT32_MAX;
+        uncertain += count == kCountUncertain ? 1u : 0u;
+        sasa[center] = sr_count_to_area(static_cast<double>(count), job.radii[job.centers[center]],
+                                        job.probe_radius, job.point_count);
+    }
+    if (unfinished) job.unfinished = true;
+    if (uncertain > 0u) job.uncertain += uncertain;
+}
+
+/* Narrows the exposed-point flags (0 or 1, all ones when unfinished). */
+struct FlagJob {
+    const uint32_t *flags;
+    unsigned char *exposed;
+    size_t count;
+    std::atomic<bool> unfinished;
+};
+
+void flag_block(void *context, int index)
+{
+    FlagJob &job = *static_cast<FlagJob *>(context);
+    const size_t begin = static_cast<size_t>(index) * kHostBlock;
+    const size_t end = std::min(job.count, begin + kHostBlock);
+    uint32_t seen = 0;
+
+    for (size_t i = begin; i < end; ++i) {
+        const uint32_t flag = job.flags[i];
+        seen |= flag;
+        job.exposed[i] = static_cast<unsigned char>(flag);
+    }
+    if (seen > 1u) job.unfinished = true;
+}
+
+/* Recomputes a launch's uncertain centres with the CPU reference, whose
+ * FP64 result the certified run promises. */
+struct RecomputeJob {
+    const double *xyz;                    /* the launch's first frame */
+    const uint32_t *counts;
+    const uint32_t *centers;
+    const double *expanded_radii;
+    const double *sphere_xyz;
+    size_t atom_count;
+    size_t center_count;
+    int point_count;
+    int threads;                          /* per frame; 0 for all */
+    double *sasa;
+    std::atomic<bool> failed;
+};
+
+void recompute_frame(void *context, int frame)
+{
+    RecomputeJob &job = *static_cast<RecomputeJob *>(context);
+    const uint32_t *const counts = job.counts + static_cast<size_t>(frame) * job.center_count;
+    const double *const xyz = job.xyz + 3u * static_cast<size_t>(frame) * job.atom_count;
+    double *const sasa = job.sasa + static_cast<size_t>(frame) * job.center_count;
+
+    try {
+        std::vector<int> atoms;
+        for (size_t center = 0; center < job.center_count; ++center) {
+            if (counts[center] == kCountUncertain) atoms.push_back(static_cast<int>(job.centers[center]));
+        }
+        if (atoms.empty()) return;
+        std::vector<double> work(4u * job.atom_count);
+        double *const x = work.data();
+        double *const y = x + job.atom_count;
+        double *const z = y + job.atom_count;
+        double *const areas = z + job.atom_count;
+        for (size_t atom = 0; atom < job.atom_count; ++atom) {
+            x[atom] = xyz[3u * atom];
+            y[atom] = xyz[3u * atom + 1u];
+            z[atom] = xyz[3u * atom + 2u];
+        }
+        if (fastsasa_cpu_shrake_rupley_centers(static_cast<int>(job.atom_count), job.point_count, x, y, z,
+                                               job.expanded_radii, job.sphere_xyz, job.threads,
+                                               FASTSASA_PRECISION_FP64, atoms.data(),
+                                               static_cast<int>(atoms.size()), areas) != FASTSASA_SUCCESS) {
+            job.failed = true;
+            return;
+        }
+        for (size_t center = 0; center < job.center_count; ++center) {
+            if (counts[center] == kCountUncertain) sasa[center] = areas[job.centers[center]];
+        }
+    } catch (...) {
+        job.failed = true;
+    }
+}
+
+/*
+ * Shrake-Rupley for one frame or many, over all atoms or a centre list.
+ *
+ * Frames are merged into launches (kLaunchCenters and friends): the atoms of
+ * a launch are concatenated, its frames share grid dimensions (the largest
+ * of the launch) but keep their own origins, and their grids are stacked
+ * along z. Each stage - upload, count, scan, fill, SR - is then one dispatch
+ * however small the frames are. Up to kVkLanes launches are in flight, each
+ * on its own buffers; the host packs the next and forms the areas of the
+ * last one meanwhile. A single frame is a launch of one.
+ */
+template <typename Real>
+int calculate_shrake_rupley(fastsasa_vk_context *context,
+                            const double *frame_xyz,
+                            const double *radii,
+                            uint32_t frame_count,
+                            uint32_t atom_count,
+                            const double *sphere_xyz,
+                            uint32_t point_count,
+                            double probe_radius,
+                            const uint32_t *requested_centers,
+                            uint32_t center_count,
+                            double *frame_sasa,
+                            bool certified)
+{
+    if (context == nullptr || frame_xyz == nullptr || radii == nullptr || sphere_xyz == nullptr ||
+        frame_sasa == nullptr || frame_count == 0 || atom_count == 0 || atom_count > kMaxAtoms ||
+        point_count == 0 || point_count > kMaxPoints || center_count == 0 || !std::isfinite(probe_radius) ||
+        probe_radius < 0.0) {
+        if (context != nullptr) context->error = "invalid Shrake-Rupley arguments";
+        return 1;
+    }
+    try {
+        using Clock = std::chrono::steady_clock;
+        const bool use_fp64 = std::is_same<Real, double>::value;
+        const SrMode mode = use_fp64 ? kSrFp64 : (certified ? kSrCertified : kSrFp32);
+        const bool profile = std::getenv("FASTSASA_VK_PROFILE") != nullptr;
+        const bool cell_order = requested_centers == nullptr && center_count == atom_count;
+        const std::vector<uint32_t> centers = center_list(requested_centers, center_count, atom_count);
+
+        double max_radius = 0.0;          /* expanded */
+        for (uint32_t atom = 0; atom < atom_count; ++atom) {
+            if (!std::isfinite(radii[atom]) || !(static_cast<Real>(radii[atom]) > Real(0))) {
+                throw std::runtime_error("radii must be finite and positive");
+            }
+            max_radius = std::max(max_radius, radii[atom] + probe_radius);
+        }
+        const Real cell_size = Real(2.0 * FASTSASA_CELL_PAD) * static_cast<Real>(max_radius);
+        std::vector<double> expanded;     /* for recompute_frame() */
+        if (certified) {
+            expanded.resize(atom_count);
+            for (uint32_t atom = 0; atom < atom_count; ++atom) expanded[atom] = radii[atom] + probe_radius;
+        }
+
+        /* Launch size. Beyond the mask shaders' point range the work per
+         * centre keeps growing with the points, so launches shrink. */
+        const uint32_t words = (point_count + 63u) / 64u;
+        const VkDeviceSize parking = kMaskPending * (sizeof(uint64_t) * words + sizeof(uint32_t));
+        uint64_t launch_limit = std::min<uint64_t>(kLaunchFrames, kLaunchAtoms / atom_count);
+        launch_limit = std::min<uint64_t>(launch_limit, kLaunchCenters / center_count);
+        launch_limit = std::min<uint64_t>(launch_limit, point_count <= 64u * kVkMaskMaxWords
+            ? kLaunchParkingBytes / (parking * center_count)
+            : static_cast<uint64_t>(kLaunchCenters) * 1024u / point_count / center_count);
+        launch_limit = std::min<uint64_t>(std::max<uint64_t>(launch_limit, 1u), frame_count);
+
+        const SharedLayout shared = stage_shared<Real>(context, sphere_xyz, point_count, centers, radii,
+                                                       atom_count, probe_radius, certified);
+        const bool mask_allowed = prepare_mask_resources(
+            context, point_count, sphere_xyz, static_cast<uint32_t>(launch_limit * center_count),
+            static_cast<uint64_t>(frame_count) * center_count, cell_order);
+        const int reference_variant = select_reference_variant(context, point_count);
+
+        /* Lanes: no more than the launches need, or than fit in half of the
+         * device's memory. */
+        VkDeviceSize device_heap = 0;
+        for (uint32_t i = 0; i < context->memory.memoryHeapCount; ++i) {
+            if ((context->memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                device_heap = std::max(device_heap, context->memory.memoryHeaps[i].size);
+            }
+        }
+        const VkDeviceSize lane_bytes =
+            launch_limit * ((sizeof(Vec4T<Real>) + 32u) * static_cast<VkDeviceSize>(atom_count) +
+                            (mask_allowed ? parking : 0u) * center_count) + 8u * kLaunchCells;
+        const uint32_t lane_count = static_cast<uint32_t>(std::max<uint64_t>(1u, std::min<uint64_t>(
+            std::min<uint64_t>(kVkLanes, (frame_count + launch_limit - 1u) / launch_limit),
+            device_heap / 2u / lane_bytes)));
+
+        const size_t frame_blocks = (atom_count + kHostBlock - 1u) / kHostBlock;
+        const size_t center_blocks = (center_count + kHostBlock - 1u) / kHostBlock;
+        std::vector<Box> blocks(static_cast<size_t>(launch_limit) * frame_blocks);
+        std::vector<Box> boxes(static_cast<size_t>(launch_limit));
+        std::vector<Vec4T<Real>> origins(static_cast<size_t>(launch_limit));
+
+        /* Reads a finished launch back into frame_sasa. */
+        const auto collect = [&](Lane &lane) {
+            wait_for_lane(context, lane);
+            const auto begin = Clock::now();
+            const uint32_t *const counts = static_cast<const uint32_t *>(lane.staging_areas.mapped);
+            const size_t items = static_cast<size_t>(lane.frame_count) * center_count;
+            double *const sasa = frame_sasa + static_cast<size_t>(lane.first_frame) * center_count;
+            AreaJob job{counts, centers.data(), radii, probe_radius, static_cast<double>(point_count),
+                        center_count, center_blocks, sasa, {false}, {0u}};
+            run_host_blocks(lane.frame_count * center_blocks, items, area_block, &job);
+            if (job.unfinished) throw_unfinished();
+            finish_counts(lane);
+            if (job.uncertain > 0u) {
+                RecomputeJob again{frame_xyz + 3u * static_cast<size_t>(lane.first_frame) * atom_count, counts,
+                                   centers.data(), expanded.data(), sphere_xyz, atom_count, center_count,
+                                   static_cast<int>(point_count), lane.frame_count > 1u ? 1 : 0, sasa, {false}};
+                fastsasa_cpu_parallel_for(static_cast<int>(lane.frame_count), recompute_frame, &again);
+                if (again.failed) throw std::runtime_error("host Shrake-Rupley recompute failed");
+            }
+            if (profile) {
+                uint64_t ticks[5]{};
+                double ms[4]{};
+                if (lane.profile_pool != VK_NULL_HANDLE &&
+                    vkGetQueryPoolResults(context->device, lane.profile_pool, 0, 5, sizeof(ticks), ticks,
+                                          sizeof(uint64_t),
+                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                    for (int i = 0; i < 4; ++i) {
+                        ms[i] = static_cast<double>(ticks[i + 1] - ticks[i]) *
+                                context->properties.limits.timestampPeriod * 1e-6;
+                    }
+                }
+                std::fprintf(stderr, "vk launch frames %u+%u atoms %u: gpu upload %.3f cells %.3f sr %.3f "
+                             "readback %.3f ms; host areas %.3f ms, %u centres recomputed\n",
+                             lane.first_frame, lane.frame_count, atom_count, ms[0], ms[1], ms[2], ms[3],
+                             std::chrono::duration<double, std::milli>(Clock::now() - begin).count(),
+                             job.uncertain.load());
+            }
+        };
+
+        /* Until an FP64 frame turns out not to be exact; coordinates from
+         * text files show that within a few atoms, before a wasted pass. */
+        bool float_upload = true;
+        for (size_t i = 0; use_fp64 && float_upload && i < 3u * std::min<size_t>(atom_count, 16u); ++i) {
+            float_upload = static_cast<double>(static_cast<float>(frame_xyz[i])) == frame_xyz[i];
+        }
+        uint32_t try_frames = static_cast<uint32_t>(launch_limit);
+        uint32_t launch = 0;
+        for (uint32_t first = 0; first < frame_count; ++launch) {
+            Lane &lane = context->lanes[launch % lane_count];
+            if (lane.in_flight) collect(lane);
+
+            /* Pack. Frames that are exact as floats (read from float
+             * trajectory files), and every FP32 run, are staged as float x,
+             * y, z and widened on the device (widen.comp): 12 bytes per atom
+             * cross the bus instead of a record. */
+            const auto pack_begin = Clock::now();
+            const uint64_t buffers_before = context->buffers_created;
+            const bool table_upload = context->mask_table_upload_bytes > 0;
+            uint32_t frames = std::min(try_frames, frame_count - first);
+            const double *const xyz = frame_xyz + 3u * static_cast<size_t>(first) * atom_count;
+            const VkDeviceSize launch_atoms = launch_limit * atom_count;
+            ensure_buffer(context, &lane.origins, sizeof(Vec4T<Real>) * launch_limit, kUpload, kDeviceMemory);
+            for (;;) {
+                const VkDeviceSize item = float_upload ? 3u * sizeof(float) : sizeof(Vec4T<Real>);
+                ensure_buffer(context, &lane.staging_atoms, item * launch_atoms,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT, kHostMemory);
+                PackJob job{xyz, radii, atom_count, frame_blocks,
+                            float_upload && !certified ? static_cast<float *>(lane.staging_atoms.mapped) : nullptr,
+                            float_upload ? nullptr : lane.staging_atoms.mapped, blocks.data()};
+                /* Certified runs take their bounds in double. */
+                run_host_blocks(frames * frame_blocks, static_cast<size_t>(frames) * atom_count,
+                                certified ? pack_block<double> : pack_block<Real>, &job);
+                bool exact = true;
+                for (uint32_t frame = 0; frame < frames; ++frame) {
+                    Box box = blocks[frame * frame_blocks];
+                    for (size_t block = 0; block < frame_blocks; ++block) {
+                        const Box &part = blocks[frame * frame_blocks + block];
+                        for (int axis = 0; axis < 3; ++axis) {
+                            box.low[axis] = std::min(box.low[axis], part.low[axis]);
+                            box.high[axis] = std::max(box.high[axis], part.high[axis]);
+                        }
+                        box.finite = box.finite && part.finite;
+                        exact = exact && part.float_exact;
+                    }
+                    if (!box.finite) throw std::runtime_error("coordinates must be finite");
+                    boxes[frame] = box;
+                }
+                if (!use_fp64 || exact || !float_upload) break;
+                float_upload = false;
+            }
+
+            /* Common grid: as many of the packed frames as fit the cell
+             * limit; the rest go to the next launch. */
+            uint32_t dims[3] = {0u, 0u, 0u};
+            uint64_t frame_cells = 0;
+            double max_coordinate = 0.0;
+            for (uint32_t frame = 0; frame < frames; ++frame) {
+                uint32_t merged[3], own[3];
+                for (int axis = 0; axis < 3; ++axis) {
+                    own[axis] = grid_dimension(boxes[frame].low[axis], boxes[frame].high[axis], cell_size);
+                    merged[axis] = std::max(dims[axis], own[axis]);
+                }
+                grid_cells(own);          /* rejects a frame that is too sparse */
+                const uint64_t layer = static_cast<uint64_t>(merged[0]) * merged[1];
+                if (frame > 0u && (layer > kLaunchCells || layer * merged[2] * (frame + 1u) > kLaunchCells)) {
+                    frames = frame;
+                    break;
+                }
+                std::copy(merged, merged + 3, dims);
+                frame_cells = grid_cells(dims);
+                for (int axis = 0; axis < 3; ++axis) {
+                    max_coordinate = std::max(max_coordinate, std::max(std::fabs(boxes[frame].low[axis]),
+                                                                       std::fabs(boxes[frame].high[axis])));
+                }
+            }
+            try_frames = static_cast<uint32_t>(std::min<uint64_t>(launch_limit, frames < try_frames
+                                                                                    ? frames : 2ull * try_frames));
+            for (uint32_t frame = 0; frame < frames; ++frame) {
+                const double *const low = boxes[frame].low;
+                origins[frame] = certified ? Vec4T<Real>{} : Vec4T<Real>{static_cast<Real>(low[0]),
+                                                                         static_cast<Real>(low[1]),
+                                                                         static_cast<Real>(low[2]), Real(0)};
+            }
+            if (certified) {
+                ShiftJob job{xyz, atom_count, frame_blocks, boxes.data(),
+                             static_cast<float *>(lane.staging_atoms.mapped)};
+                run_host_blocks(frames * frame_blocks, static_cast<size_t>(frames) * atom_count, shift_block, &job);
+            }
+
+            /* The FP32 shaders form x / cell in float, off by up to 6 u dim
+             * for each atom of a pair (u = 2^-24; Vulkan division is good to
+             * 2.5 ulp). FASTSASA_CELL_PAD covers that for 1,000 cells to a
+             * side; larger grids get wider cells. */
+            Real launch_cell = cell_size;
+            const uint32_t longest = std::max(dims[0], std::max(dims[1], dims[2]));
+            if (!use_fp64 && longest > 1000u) {
+                launch_cell = static_cast<Real>(cell_size * (1.0 + 16.0 * FASTSASA_FLOAT_UNIT * longest));
+                std::fill(dims, dims + 3, 0u);
+                for (uint32_t frame = 0; frame < frames; ++frame) {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        dims[axis] = std::max(dims[axis], grid_dimension(boxes[frame].low[axis],
+                                                                         boxes[frame].high[axis], launch_cell));
+                    }
+                }
+                frame_cells = grid_cells(dims);
+            }
+
+            const uint32_t total_atoms = frames * atom_count;
+            const uint32_t total_centers = frames * center_count;
+            const double extent = static_cast<double>(launch_cell) *
+                                  (std::max(dims[0], std::max(dims[1], dims[2])) + 1.0);
+            const ParametersT<Real> parameters{
+                total_atoms, point_count, total_centers, 0u, dims[0], dims[1], dims[2], atom_count, center_count,
+                static_cast<Real>(certified ? 0.0 : probe_radius), launch_cell,
+                static_cast<Real>(certified || sr_fp64_hybrid_enabled()
+                                      ? certified_margin(extent, max_radius, max_coordinate)
+                                      : 1.0e30)};
+
+            int trial = -1;
+            const bool use_mask = mask_allowed &&
+                                  choose_mask_shader(context, mode, point_count, total_centers, &trial);
+            const int program = use_mask ? kProgramMask + mode * kVkMaskMaxWords + static_cast<int>(words) - 1
+                                         : kProgramReference + mode * 3 + reference_variant;
+            /* Mask centres per dispatch: a frame too large for the parking
+             * space takes several, one after the other. */
+            const uint64_t group_limit = context->properties.limits.maxComputeWorkGroupCount[0];
+            const uint32_t park = static_cast<uint32_t>(std::min<uint64_t>(
+                (total_centers + kSrThreads - 1ull) / kSrThreads,
+                std::min<uint64_t>(group_limit, kLaunchParkingBytes / (parking * kSrThreads)))) * kSrThreads;
+
+            check_storage_range(context, sizeof(Vec4T<Real>) * launch_atoms, "atom buffer");
+            ensure_buffer(context, &lane.atoms, sizeof(Vec4T<Real>) * launch_atoms, kUpload, kDeviceMemory);
+            if (float_upload) {
+                ensure_buffer(context, &lane.coords, 3u * sizeof(float) * launch_atoms, kUpload, kDeviceMemory);
+            }
+            ensure_cell_buffers(context, lane, frame_cells * frames, launch_atoms);
+            const VkDeviceSize count_bytes = sizeof(uint32_t) * static_cast<VkDeviceSize>(total_centers);
+            check_storage_range(context, sizeof(uint32_t) * launch_limit * center_count, "area buffer");
+            ensure_buffer(context, &lane.areas, sizeof(uint32_t) * launch_limit * center_count, kReadback,
+                          kDeviceMemory);
+            ensure_buffer(context, &lane.staging_areas, sizeof(uint32_t) * launch_limit * center_count,
+                          VK_BUFFER_USAGE_TRANSFER_DST_BIT, readback_memory_flags(context->physical));
+            if (use_mask) {
+                ensure_buffer(context, &lane.mask_pending, sizeof(uint64_t) * kMaskPending * words * park, kStorage,
+                              kDeviceMemory);
+                ensure_buffer(context, &lane.mask_pending_slot, sizeof(uint32_t) * kMaskPending * park, kStorage,
+                              kDeviceMemory);
+            }
+            write_descriptor_set(context, lane, context->points, lane.areas);
+
+            begin_commands(context, lane);
+            const bool stamps = profile && context->properties.limits.timestampComputeAndGraphics;
+            if (stamps && lane.profile_pool == VK_NULL_HANDLE) {
+                VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = 5;
+                check(vkCreateQueryPool(context->device, &info, nullptr, &lane.profile_pool), "vkCreateQueryPool");
+            }
+            if (stamps) vkCmdResetQueryPool(lane.command, lane.profile_pool, 0, 5);
+            const auto stamp = [&](uint32_t i) {
+                if (stamps) {
+                    vkCmdWriteTimestamp(lane.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, lane.profile_pool, i);
+                }
+            };
+            stamp(0);
+            if (launch == 0u) record_shared_uploads(context, lane, shared);
+            const VkBufferCopy upload{0, 0, (float_upload ? 3u * sizeof(float) : sizeof(Vec4T<Real>)) *
+                                                static_cast<VkDeviceSize>(total_atoms)};
+            vkCmdCopyBuffer(lane.command, lane.staging_atoms.handle,
+                            float_upload ? lane.coords.handle : lane.atoms.handle, 1, &upload);
+            /* The origins are read by every invocation, so they live in
+             * device memory; they are small enough to travel in the commands. */
+            vkCmdUpdateBuffer(lane.command, lane.origins.handle, 0, sizeof(Vec4T<Real>) * frames, origins.data());
+            record_counts_clear(lane);
+            record_barrier(lane.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            if (float_upload) {
+                bind_program(context, lane, use_fp64 ? kProgramWiden64 : kProgramWiden32);
+                dispatch_chunked(context, lane.command, parameters,
+                                 (static_cast<uint64_t>(total_atoms) + kBinThreads - 1u) / kBinThreads, kBinThreads);
+                record_stage_barrier(lane.command);
+            }
+            stamp(1);
+            record_cell_list_build(context, lane, parameters);
+            stamp(2);
+            bind_program(context, lane, program);
+            if (use_mask) {
+                context->sr_workgroup_size = kSrThreads;
+                for (uint32_t done = 0; done < total_centers;) {
+                    if (done > 0u) record_stage_barrier(lane.command);
+                    const uint32_t count = std::min(park, total_centers - done);
+                    dispatch_chunked(context, lane.command, parameters, (count + kSrThreads - 1u) / kSrThreads,
+                                     kSrThreads, done / kSrThreads);
+                    done += count;
+                }
+            } else {
+                dispatch_chunked(context, lane.command, parameters,
+                                 (static_cast<uint64_t>(total_centers) + context->sr_atoms_per_group - 1u) /
+                                     context->sr_atoms_per_group,
+                                 context->sr_atoms_per_group);
+            }
+            stamp(3);
+            record_readback(lane, lane.areas, &lane.staging_areas, count_bytes);
+            stamp(4);
+            lane.first_frame = first;
+            lane.frame_count = frames;
+            if (trial >= 0) {
+                /* A timed launch runs alone. */
+                for (uint32_t other = 1; other < lane_count; ++other) {
+                    Lane &earlier = context->lanes[(launch + other) % lane_count];
+                    if (earlier.in_flight) collect(earlier);
+                }
+            }
+            const auto submitted = Clock::now();
+            submit_commands(context, lane);
+            if (trial >= 0) {
+                check(vkWaitForFences(context->device, 1, &lane.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+                record_mask_trial(context, trial, use_mask,
+                                  !table_upload && context->buffers_created == buffers_before,
+                                  std::chrono::duration<double>(Clock::now() - submitted).count(), total_centers);
+            }
+            if (profile) {
+                std::fprintf(stderr, "vk submit frames %u+%u %s: host pack+record %.3f ms, grid %ux%ux%u\n", first,
+                             frames, use_mask ? "mask" : "reference",
+                             std::chrono::duration<double, std::milli>(submitted - pack_begin).count(), dims[0],
+                             dims[1], dims[2]);
+            }
+            first += frames;
+        }
+        for (uint32_t other = 0; other < lane_count; ++other) {
+            Lane &lane = context->lanes[(launch + other) % lane_count];
+            if (lane.in_flight) collect(lane);
+        }
+        context->error.clear();
+        return 0;
+    } catch (const std::exception &error) {
+        abandon_launches(context);
+        context->error = error.what();
+        return 1;
+    }
 }
 
 /*
@@ -1096,10 +1893,11 @@ constexpr uint64_t kLrFirstSubmitGroups = 256;
  * watchdog. Results do not depend on the split. */
 template <typename Real>
 void record_lee_richards_slices(fastsasa_vk_context *context,
+                                Lane &lane,
                                 const ParametersT<Real> &parameters,
-                                uint64_t total_groups,
-                                bool use_fp64)
+                                uint64_t total_groups)
 {
+    const bool use_fp64 = std::is_same<Real, double>::value;
     double &rate = context->lr_groups_per_second[use_fp64 ? 1 : 0];
     uint64_t done = 0;
 
@@ -1111,17 +1909,14 @@ void record_lee_richards_slices(fastsasa_vk_context *context,
         } else {
             groups = std::min<uint64_t>(groups, kLrFirstSubmitGroups);
         }
-        dispatch_chunked(context, parameters, groups, kSrThreads, done);
+        bind_program(context, lane, use_fp64 ? kProgramLr64 : kProgramLr32);
+        dispatch_chunked(context, lane.command, parameters, groups, kSrThreads, done);
         done += groups;
         if (done >= total_groups) return;
 
-        check(vkEndCommandBuffer(context->command), "vkEndCommandBuffer");
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &context->command;
         const auto start = std::chrono::steady_clock::now();
-        check(vkQueueSubmit(context->queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
-        check(vkQueueWaitIdle(context->queue), "vkQueueWaitIdle");
+        submit_commands(context, lane);
+        wait_for_lane(context, lane);
         const double seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - start).count();
         /* The first submission also carries the uploads and the cell list,
@@ -1130,729 +1925,190 @@ void record_lee_richards_slices(fastsasa_vk_context *context,
         const double measured = static_cast<double>(groups) / std::max(seconds, 1.0e-6);
         rate = seconds >= 1.0e-3 ? measured : std::max(rate, 16.0 * groups / kLrSubmitSeconds);
 
-        check(vkResetCommandBuffer(context->command, 0), "vkResetCommandBuffer");
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(vkBeginCommandBuffer(context->command, &begin), "vkBeginCommandBuffer");
+        begin_commands(context, lane);
         /* Make the earlier submissions' buffer writes (cell list, slices)
          * visible to this one. */
-        VkMemoryBarrier carry{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        carry.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        carry.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(context->command,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &carry, 0, nullptr, 0, nullptr);
-        vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          use_fp64 ? context->lr_fp64_pipeline : context->lr_pipeline);
-        vkCmdBindDescriptorSets(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                context->pipeline_layout, 0, 1,
-                                &context->descriptor_set, 0, nullptr);
+        record_barrier(lane.command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     }
 }
 
-template <typename Real>
-int calculate(fastsasa_vk_context *context,
-              const double *xyz,
-              const double *radii,
-              uint32_t atom_count,
-              const double *sphere_xyz,
-              uint32_t point_count,
-              double probe_radius,
-              const uint32_t *requested_centers,
-              uint32_t center_count,
-              double *sasa,
-              bool lee_richards)
+/* One frame's atom records and grid in lane 0, for the calculations that
+ * take frames one at a time. */
+struct FrameGrid {
+    uint32_t dims[3];
+    double low[3];
+    double cell_size;
+};
+
+template <typename Real, typename Coordinate>
+FrameGrid stage_single_frame(fastsasa_vk_context *context,
+                             Lane &lane,
+                             const Coordinate &coordinate,
+                             const double *radii,
+                             uint32_t atom_count,
+                             double probe_radius)
 {
-    if (context == nullptr || xyz == nullptr || radii == nullptr ||
-        (!lee_richards && sphere_xyz == nullptr) || sasa == nullptr || atom_count == 0 ||
-        point_count == 0 || center_count == 0 || !std::isfinite(probe_radius) ||
-        probe_radius < 0.0) {
-        if (context != nullptr) context->error = "invalid Shrake-Rupley arguments";
-        return 1;
+    const VkDeviceSize atom_bytes = sizeof(Vec4T<Real>) * static_cast<VkDeviceSize>(atom_count);
+    check_storage_range(context, atom_bytes, "atom buffer");
+    ensure_buffer(context, &lane.staging_atoms, atom_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, kHostMemory);
+    ensure_buffer(context, &lane.atoms, atom_bytes, kUpload, kDeviceMemory);
+    ensure_buffer(context, &lane.origins, sizeof(Vec4T<Real>), kUpload, kDeviceMemory);
+
+    Vec4T<Real> *const records = static_cast<Vec4T<Real> *>(lane.staging_atoms.mapped);
+    const Real infinity = std::numeric_limits<Real>::infinity();
+    Real low[3] = {infinity, infinity, infinity};
+    Real high[3] = {-infinity, -infinity, -infinity};
+    Real max_radius = Real(0);
+    for (uint32_t atom = 0; atom < atom_count; ++atom) {
+        const Real position[3] = {static_cast<Real>(coordinate(atom, 0)), static_cast<Real>(coordinate(atom, 1)),
+                                  static_cast<Real>(coordinate(atom, 2))};
+        const Real radius = static_cast<Real>(radii[atom]);
+        if (!std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2]) ||
+            !std::isfinite(radius) || !(radius > Real(0))) {
+            throw std::runtime_error("coordinates and radii must be finite; radii must be positive");
+        }
+        records[atom] = {position[0], position[1], position[2], radius};
+        for (int axis = 0; axis < 3; ++axis) {
+            low[axis] = std::min(low[axis], position[axis]);
+            high[axis] = std::max(high[axis], position[axis]);
+        }
+        max_radius = std::max(max_radius, radius + static_cast<Real>(probe_radius));
     }
 
+    FrameGrid grid{};
+    const Real cell_size = Real(2.0 * FASTSASA_CELL_PAD) * max_radius;
+    grid.cell_size = cell_size;
+    for (int axis = 0; axis < 3; ++axis) {
+        grid.low[axis] = low[axis];
+        grid.dims[axis] = grid_dimension(low[axis], high[axis], grid.cell_size);
+    }
+    ensure_cell_buffers(context, lane, grid_cells(grid.dims), atom_count);
+    return grid;
+}
+
+/* Records the uploads of stage_single_frame() and the shared inputs, the
+ * cell-list build, and nothing else. */
+template <typename Real>
+void record_single_frame(fastsasa_vk_context *context,
+                         Lane &lane,
+                         const SharedLayout &shared,
+                         const FrameGrid &grid,
+                         const ParametersT<Real> &parameters)
+{
+    const Vec4T<Real> origin{static_cast<Real>(grid.low[0]), static_cast<Real>(grid.low[1]),
+                             static_cast<Real>(grid.low[2]), Real(0)};
+    record_shared_uploads(context, lane, shared);
+    vkCmdUpdateBuffer(lane.command, lane.origins.handle, 0, sizeof(origin), &origin);
+    const VkBufferCopy atoms{0, 0, sizeof(Vec4T<Real>) * static_cast<VkDeviceSize>(parameters.atom_count)};
+    vkCmdCopyBuffer(lane.command, lane.staging_atoms.handle, lane.atoms.handle, 1, &atoms);
+    record_counts_clear(lane);
+    record_barrier(lane.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    record_cell_list_build(context, lane, parameters);
+}
+
+/* Lee-Richards for one frame. */
+template <typename Real>
+int calculate_lee_richards(fastsasa_vk_context *context,
+                           const double *xyz,
+                           const double *radii,
+                           uint32_t atom_count,
+                           uint32_t slice_count,
+                           double probe_radius,
+                           const uint32_t *requested_centers,
+                           uint32_t center_count,
+                           double *sasa)
+{
+    if (context == nullptr || xyz == nullptr || radii == nullptr || sasa == nullptr || atom_count == 0 ||
+        atom_count > kMaxAtoms || slice_count == 0 || center_count == 0 || !std::isfinite(probe_radius) ||
+        probe_radius < 0.0) {
+        if (context != nullptr) context->error = "invalid Lee-Richards arguments";
+        return 1;
+    }
     try {
-        const auto pt0 = std::chrono::steady_clock::now();
         const bool use_fp64 = std::is_same<Real, double>::value;
-        /* The FP32 shadow serves the FP64 prefilter and is the FP32 path's
-         * neighbour record, so it is built for every SR run. */
-        const bool sr_hybrid = !lee_richards;
-        /* The FP64 gather shader derives the shadow on the device. */
-        const bool host_shadow = sr_hybrid && !use_fp64;
-        std::vector<Vec4T<Real>> atoms(atom_count);
-        std::vector<Vec4T<float>> shadow(host_shadow ? atom_count : 1u);
-        std::vector<Vec4T<Real>> points(lee_richards ? 1u : point_count);
-        std::vector<uint32_t> centers(center_count);
-        Real min_x = std::numeric_limits<Real>::infinity();
-        Real min_y = min_x;
-        Real min_z = min_x;
-        Real max_x = -min_x;
-        Real max_y = -min_x;
-        Real max_z = -min_x;
-        Real max_expanded_radius = Real(0);
-        for (uint32_t i = 0; i < atom_count; ++i) {
-            const Real x = static_cast<Real>(xyz[3u * i]);
-            const Real y = static_cast<Real>(xyz[3u * i + 1u]);
-            const Real z = static_cast<Real>(xyz[3u * i + 2u]);
-            const Real radius = static_cast<Real>(radii[i]);
-            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-                !std::isfinite(radius) || radius <= 0.0f) {
-                throw std::runtime_error("coordinates and radii must be finite; radii must be positive");
-            }
-            atoms[i] = {x, y, z, radius};
-            min_x = std::min(min_x, x);
-            min_y = std::min(min_y, y);
-            min_z = std::min(min_z, z);
-            max_x = std::max(max_x, x);
-            max_y = std::max(max_y, y);
-            max_z = std::max(max_z, z);
-            max_expanded_radius = std::max(
-                max_expanded_radius, radius + static_cast<Real>(probe_radius));
-        }
-        if (host_shadow) {
-            /* The FP32 shadow is grid-local (the FP64 coordinates are not
-             * shifted), which keeps its magnitudes inside the extent the
-             * prefilter margin is derived from. */
-            for (uint32_t i = 0; i < atom_count; ++i) {
-                const double expanded = static_cast<double>(atoms[i].w) + probe_radius;
-                shadow[i] = {(float)(atoms[i].x - min_x), (float)(atoms[i].y - min_y),
-                             (float)(atoms[i].z - min_z), (float)(expanded * expanded)};
-            }
-        }
-        if (lee_richards) {
-            points[0] = {};
-        } else {
-            for (uint32_t i = 0; i < point_count; ++i) {
-                points[i] = {static_cast<Real>(sphere_xyz[3u * i]),
-                             static_cast<Real>(sphere_xyz[3u * i + 1u]),
-                             static_cast<Real>(sphere_xyz[3u * i + 2u]), Real(0)};
-            }
-        }
-        for (uint32_t i = 0; i < center_count; ++i) {
-            const uint32_t center = requested_centers == nullptr ? i : requested_centers[i];
-            if (center >= atom_count) throw std::runtime_error("center index is outside atom array");
-            centers[i] = center;
-        }
-
-        const Real cell_size = Real(2) * max_expanded_radius;
-        auto dimension = [cell_size](Real minimum, Real maximum) {
-            const double cells = std::floor((static_cast<double>(maximum) - minimum) /
-                                            cell_size) + 1.0;
-            if (cells < 1.0 || cells > std::numeric_limits<uint32_t>::max()) {
-                throw std::runtime_error("invalid cell-grid dimension");
-            }
-            return static_cast<uint32_t>(cells);
-        };
-        const uint32_t dim_x = dimension(min_x, max_x);
-        const uint32_t dim_y = dimension(min_y, max_y);
-        const uint32_t dim_z = dimension(min_z, max_z);
-        const uint64_t cell_count = static_cast<uint64_t>(dim_x) * dim_y * dim_z;
-        if (cell_count == 0 || cell_count > kMaxCells) {
-            throw std::runtime_error("cell grid is too large; unwrap or filter sparse coordinates");
-        }
-
-        const VkDeviceSize atom_bytes = sizeof(Vec4T<Real>) * (VkDeviceSize)atom_count;
-        const VkDeviceSize point_storage_bytes = lee_richards
-            ? sizeof(Real) * static_cast<uint64_t>(center_count) * point_count
-            : sizeof(Vec4T<Real>) * points.size();
-        const VkDeviceSize head_bytes = sizeof(int32_t) * cell_count;
-        const VkDeviceSize next_bytes = sizeof(int32_t) * (VkDeviceSize)atom_count;
-        const VkDeviceSize center_bytes = sizeof(uint32_t) * (VkDeviceSize)center_count;
-        const VkDeviceSize area_bytes = sizeof(Real) * (VkDeviceSize)center_count;
-        check_storage_range(context, atom_bytes, "atom buffer");
-        check_storage_range(context, point_storage_bytes, "point buffer");
-        check_storage_range(context, head_bytes, "cell-head buffer");
-        check_storage_range(context, next_bytes, "cell-link buffer");
-        check_storage_range(context, center_bytes, "center buffer");
-        check_storage_range(context, area_bytes, "area buffer");
-
-        const VkMemoryPropertyFlags device_memory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        const VkMemoryPropertyFlags host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        const auto pt1 = std::chrono::steady_clock::now();
-        ensure_buffer(context, &context->atoms, sizeof(Vec4T<Real>) * atom_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->points, point_storage_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->cell_counts, sizeof(int32_t) * cell_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      device_memory);
-        ensure_buffer(context, &context->heads, sizeof(int32_t) * (cell_count + 1u),
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->next, sizeof(int32_t) * atom_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, device_memory);
-        ensure_buffer(context, &context->centers, sizeof(uint32_t) * center_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->areas, sizeof(Real) * center_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, device_memory);
-        ensure_buffer(context, &context->staging_atoms, sizeof(Vec4T<Real>) * atom_count,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, readback_memory_flags(context->physical));
-        ensure_buffer(context, &context->staging_points, sizeof(Vec4T<Real>) * points.size(),
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory);
-        ensure_buffer(context, &context->staging_centers, sizeof(uint32_t) * center_count,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory);
-        ensure_buffer(context, &context->staging_areas, sizeof(Real) * center_count,
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        Lane &lane = context->lanes[0];
+        const std::vector<uint32_t> centers = center_list(requested_centers, center_count, atom_count);
+        const FrameGrid grid = stage_single_frame<Real>(
+            context, lane, [xyz](uint32_t atom, int axis) { return xyz[3u * static_cast<size_t>(atom) + axis]; },
+            radii, atom_count, probe_radius);
+        const SharedLayout shared = stage_shared<Real>(context, nullptr, 0, centers, radii, atom_count,
+                                                       probe_radius, false);
+        const uint64_t slices = static_cast<uint64_t>(center_count) * slice_count;
+        const VkDeviceSize area_bytes = sizeof(Real) * static_cast<VkDeviceSize>(center_count);
+        check_storage_range(context, sizeof(Real) * slices, "slice buffer");
+        ensure_buffer(context, &context->lr_slices, sizeof(Real) * slices, kUpload, kDeviceMemory);
+        ensure_buffer(context, &lane.areas, area_bytes, kReadback, kDeviceMemory);
+        ensure_buffer(context, &lane.staging_areas, area_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       readback_memory_flags(context->physical));
-        ensure_buffer(context, &context->atoms_shadow,
-                      host_shadow ? sizeof(Vec4T<float>) * atom_count : 4u,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->atoms_shadow_sorted,
-                      sr_hybrid ? sizeof(Vec4T<float>) * atom_count : 4u,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, device_memory);
-        ensure_buffer(context, &context->staging_atoms_shadow,
-                      host_shadow ? sizeof(Vec4T<float>) * atom_count : 4u,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, readback_memory_flags(context->physical));
-        if (host_shadow) {
-            std::memcpy(context->staging_atoms_shadow.mapped, shadow.data(),
-                        sizeof(Vec4T<float>) * atom_count);
-        }
-        std::memcpy(context->staging_atoms.mapped, atoms.data(),
-                    sizeof(Vec4T<Real>) * atom_count);
-        std::memcpy(context->staging_points.mapped, points.data(),
-                    sizeof(Vec4T<Real>) * points.size());
-        std::memcpy(context->staging_centers.mapped, centers.data(),
-                    sizeof(uint32_t) * center_count);
-        if (!lee_richards) {
-            prepare_mask_resources(context, point_count, sphere_xyz, center_count, 1u,
-                                   requested_centers == nullptr && center_count == atom_count, use_fp64);
-        }
-        update_descriptors(context);
-        const auto pt2 = std::chrono::steady_clock::now();
+        write_descriptor_set(context, lane, context->lr_slices, lane.areas);
 
         const ParametersT<Real> parameters{
-            atom_count, point_count, center_count, 0u, dim_x, dim_y, dim_z,
-            static_cast<Real>(probe_radius), cell_size, min_x, min_y, min_z,
-            static_cast<Real>(sr_hybrid
-                ? sr_hybrid_margin(static_cast<double>(cell_size),
-                                   dim_x, dim_y, dim_z)
-                : 0.0)};
-        check(vkResetCommandBuffer(context->command, 0), "vkResetCommandBuffer");
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(vkBeginCommandBuffer(context->command, &begin), "vkBeginCommandBuffer");
-        const bool gpu_profile = std::getenv("FASTSASA_VK_PROFILE") != nullptr &&
-                                 context->properties.limits.timestampComputeAndGraphics;
-        if (gpu_profile && context->profile_pool == VK_NULL_HANDLE) {
-            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qi.queryCount = 8;
-            check(vkCreateQueryPool(context->device, &qi, nullptr, &context->profile_pool), "vkCreateQueryPool");
-        }
-        auto stamp = [&](uint32_t i) {
-            if (gpu_profile) vkCmdWriteTimestamp(context->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, context->profile_pool, i);
-        };
-        if (gpu_profile) vkCmdResetQueryPool(context->command, context->profile_pool, 0, 8);
-        stamp(0);
-        record_mask_table_upload(context);
+            atom_count, slice_count, center_count, 0u, grid.dims[0], grid.dims[1], grid.dims[2], atom_count,
+            center_count, static_cast<Real>(probe_radius), static_cast<Real>(grid.cell_size), Real(0)};
+        begin_commands(context, lane);
+        /* Every slice starts as all-ones bits (NaN in FP32 and FP64), so
+         * a slice whose submission never ran (a driver reset that still
+         * reports success) cannot pass as a real area: its atom is
+         * recomputed on the host (or the readback check fails the call). */
+        vkCmdFillBuffer(lane.command, context->lr_slices.handle, 0, VK_WHOLE_SIZE, 0xFFFFFFFFu);
+        record_single_frame(context, lane, shared, grid, parameters);
+        record_lee_richards_slices(context, lane, parameters, (slices + kSrThreads - 1u) / kSrThreads);
+        record_stage_barrier(lane.command);
+        bind_program(context, lane, use_fp64 ? kProgramLrReduce64 : kProgramLrReduce32);
+        dispatch_chunked(context, lane.command, parameters,
+                         (static_cast<uint64_t>(center_count) + kSrThreads - 1u) / kSrThreads, kSrThreads);
+        record_readback(lane, lane.areas, &lane.staging_areas, area_bytes);
+        submit_commands(context, lane);
+        wait_for_lane(context, lane);
 
-        VkBufferCopy atom_copy{0, 0, sizeof(Vec4T<Real>) * atom_count};
-        VkBufferCopy point_copy{0, 0, sizeof(Vec4T<Real>) * points.size()};
-        VkBufferCopy center_copy{0, 0, sizeof(uint32_t) * center_count};
-        vkCmdCopyBuffer(context->command, context->staging_atoms.handle,
-                        context->atoms.handle, 1, &atom_copy);
-        if (host_shadow) {
-            VkBufferCopy shadow_copy{0, 0, sizeof(Vec4T<float>) * atom_count};
-            vkCmdCopyBuffer(context->command, context->staging_atoms_shadow.handle,
-                            context->atoms_shadow.handle, 1, &shadow_copy);
-        }
-        if (!lee_richards) {
-            /* In Lee-Richards mode the points binding is slice scratch and can
-             * be smaller than one Vec4; copying the dummy point would read and
-             * write out of bounds. */
-            vkCmdCopyBuffer(context->command, context->staging_points.handle,
-                            context->points.handle, 1, &point_copy);
-        }
-        vkCmdCopyBuffer(context->command, context->staging_centers.handle,
-                        context->centers.handle, 1, &center_copy);
-        stamp(1);
-        record_cell_list_build(context, parameters, atom_count, cell_count, use_fp64, sr_hybrid);
-        stamp(2);
-
-        if (lee_richards) {
-            /* Every slice starts as all-ones bits (NaN in FP32 and FP64), so
-             * a slice whose submission never ran (a driver reset that still
-             * reports success) cannot pass as a real area: its atom is
-             * recomputed on the host (or the readback check fails the call). */
-            vkCmdFillBuffer(context->command, context->points.handle, 0, VK_WHOLE_SIZE, 0xFFFFFFFFu);
-            VkMemoryBarrier fill_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            fill_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            fill_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fill_barrier,
-                                 0, nullptr, 0, nullptr);
-            vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                              use_fp64 ? context->lr_fp64_pipeline
-                                       : context->lr_pipeline);
-            const uint64_t slices = static_cast<uint64_t>(center_count) * point_count;
-            record_lee_richards_slices(context, parameters, (slices + kSrThreads - 1u) / kSrThreads,
-                                       use_fp64);
-            VkMemoryBarrier slice_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            slice_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            slice_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                                 &slice_barrier, 0, nullptr, 0, nullptr);
-            vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                              use_fp64 ? context->lr_reduce_fp64_pipeline
-                                       : context->lr_reduce_pipeline);
-            dispatch_chunked(context, parameters,
-                             (center_count + kSrThreads - 1u) / kSrThreads,
-                             kSrThreads);
-        } else {
-            vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                              select_sr_pipeline(context, point_count, use_fp64));
-            /* One workgroup per center; base_index advances per workgroup. */
-            dispatch_chunked(context, parameters,
-                             (center_count + context->sr_atoms_per_group - 1u) /
-                                 context->sr_atoms_per_group,
-                             context->sr_atoms_per_group);
-        }
-
-        stamp(3);
-        VkMemoryBarrier output_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        output_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        output_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &output_barrier,
-                             0, nullptr, 0, nullptr);
-        VkBufferCopy area_copy{0, 0, sizeof(Real) * center_count};
-        vkCmdCopyBuffer(context->command, context->areas.handle,
-                        context->staging_areas.handle, 1, &area_copy);
-        VkMemoryBarrier host_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        host_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        host_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_barrier,
-                             0, nullptr, 0, nullptr);
-        stamp(4);
-        check(vkEndCommandBuffer(context->command), "vkEndCommandBuffer");
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &context->command;
-        const auto pt3 = std::chrono::steady_clock::now();
-        poison_readback(&context->staging_areas, sizeof(Real) * center_count);
-        check(vkQueueSubmit(context->queue, 1, &submit, VK_NULL_HANDLE),
-              "vkQueueSubmit");
-        check(vkQueueWaitIdle(context->queue), "vkQueueWaitIdle");
-        const auto pt4 = std::chrono::steady_clock::now();
-        mask_tuning_record(context, std::chrono::duration<double>(pt4 - pt2).count(), 1u);
-        if (gpu_profile) {
-            uint64_t ticks[5]{};
-            if (vkGetQueryPoolResults(context->device, context->profile_pool, 0, 5, sizeof(ticks), ticks,
-                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-                const double ns = context->properties.limits.timestampPeriod;
-                std::fprintf(stderr, "vk gpu atoms=%u upload %.3f cells %.3f sr %.3f readback %.3f ms\n", atom_count,
-                             (ticks[1] - ticks[0]) * ns * 1e-6, (ticks[2] - ticks[1]) * ns * 1e-6,
-                             (ticks[3] - ticks[2]) * ns * 1e-6, (ticks[4] - ticks[3]) * ns * 1e-6);
-            }
-        }
-        const Real *areas = static_cast<const Real *>(context->staging_areas.mapped);
+        const Real *areas = static_cast<const Real *>(lane.staging_areas.mapped);
         require_readback(areas, center_count);
+        finish_counts(lane);
         for (uint32_t center = 0; center < center_count; ++center) {
-            sasa[center] = lee_richards
-                ? static_cast<double>(areas[center])
-                : sr_count_to_area(static_cast<double>(areas[center]),
-                                   radii[centers[center]], probe_radius,
-                                   point_count);
+            sasa[center] = static_cast<double>(areas[center]);
         }
-        if (lee_richards) {
-            recompute_nan_lee_richards(xyz, radii, atom_count, point_count, probe_radius,
-                                       centers.data(), center_count, sasa);
-        }
-        if (std::getenv("FASTSASA_VK_PROFILE") != nullptr) {
-            const auto ms = [](auto x, auto y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
-            const auto pt5 = std::chrono::steady_clock::now();
-            std::fprintf(stderr, "vk call atoms=%u pack %.3f buffers+staging %.3f record %.3f submit+wait %.3f readout %.3f\n", atom_count, ms(pt0,pt1), ms(pt1,pt2), ms(pt2,pt3), ms(pt3,pt4), ms(pt4,pt5));
-        }
+        recompute_nan_lee_richards(xyz, radii, atom_count, slice_count, probe_radius,
+                                   centers.data(), center_count, sasa);
         context->error.clear();
         return 0;
     } catch (const std::exception &error) {
+        abandon_launches(context);
         context->error = error.what();
         return 1;
     }
 }
 
+/* Lee-Richards frames run one at a time so each can be split into short
+ * submissions (see record_lee_richards_slices); the work per frame dwarfs
+ * what batching would save. */
 template <typename Real>
-int calculate_frames(fastsasa_vk_context *context,
-                     const double *frame_xyz,
-                     const double *radii,
-                     uint32_t frame_count,
-                     uint32_t atom_count,
-                     const double *sphere_xyz,
-                     uint32_t resolution,
-                     double probe_radius,
-                     const uint32_t *requested_centers,
-                     uint32_t center_count,
-                     double *frame_sasa,
-                     bool lee_richards)
+int calculate_lee_richards_frames(fastsasa_vk_context *context,
+                                  const double *frame_xyz,
+                                  const double *radii,
+                                  uint32_t frame_count,
+                                  uint32_t atom_count,
+                                  uint32_t slice_count,
+                                  double probe_radius,
+                                  const uint32_t *requested_centers,
+                                  uint32_t center_count,
+                                  double *frame_sasa)
 {
-    if (context == nullptr || frame_xyz == nullptr || radii == nullptr ||
-        frame_sasa == nullptr || frame_count == 0 || atom_count == 0 ||
-        center_count == 0 || resolution == 0 ||
-        !std::isfinite(probe_radius) || probe_radius < 0.0 ||
-        (!lee_richards && sphere_xyz == nullptr)) {
+    if (context == nullptr || frame_xyz == nullptr || frame_sasa == nullptr || frame_count == 0) {
         if (context != nullptr) context->error = "invalid frame arguments";
         return 1;
     }
-    if (lee_richards) {
-        /* Lee-Richards frames run one at a time so each can be split into
-         * short submissions (see record_lee_richards_slices); the work per
-         * frame dwarfs what batching would save. */
-        for (uint32_t frame = 0; frame < frame_count; ++frame) {
-            if (calculate<Real>(context, frame_xyz + 3ull * static_cast<size_t>(frame) * atom_count,
-                                radii, atom_count, sphere_xyz, resolution, probe_radius,
-                                requested_centers, center_count,
-                                frame_sasa + static_cast<size_t>(frame) * center_count, true) != 0) {
-                return 1;
-            }
+    for (uint32_t frame = 0; frame < frame_count; ++frame) {
+        if (calculate_lee_richards<Real>(context, frame_xyz + 3u * static_cast<size_t>(frame) * atom_count,
+                                         radii, atom_count, slice_count, probe_radius, requested_centers,
+                                         center_count,
+                                         frame_sasa + static_cast<size_t>(frame) * center_count) != 0) {
+            return 1;
         }
-        return 0;
     }
-    try {
-        const auto profile_t0 = std::chrono::steady_clock::now();
-        const bool use_fp64 = std::is_same<Real, double>::value;
-        /* The FP32 shadow serves the FP64 prefilter and is the FP32 path's
-         * neighbour record, so it is built for every SR run. */
-        const bool sr_hybrid = !lee_richards;
-        /* Atom records and the FP32 shadow are written straight into the
-         * (host-cached) staging buffers: per-batch temporaries of
-         * frames x atoms records cost more in allocation and page faults
-         * than the GPU work on large systems. */
-        const size_t record_count = static_cast<size_t>(frame_count) * atom_count;
-        /* The FP64 gather shader derives the shadow on the device. */
-        const bool host_shadow = sr_hybrid && !use_fp64;
-        const size_t shadow_count = host_shadow ? record_count : 1u;
-        ensure_buffer(context, &context->staging_atoms,
-                      sizeof(Vec4T<Real>) * record_count,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, readback_memory_flags(context->physical));
-        ensure_buffer(context, &context->staging_atoms_shadow,
-                      host_shadow ? sizeof(Vec4T<float>) * shadow_count : 4u,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, readback_memory_flags(context->physical));
-        Vec4T<Real> *const atoms = static_cast<Vec4T<Real> *>(context->staging_atoms.mapped);
-        Vec4T<float> *const shadow = static_cast<Vec4T<float> *>(context->staging_atoms_shadow.mapped);
-        std::vector<Vec4T<Real>> points(lee_richards ? 1u : resolution);
-        std::vector<uint32_t> centers(center_count);
-        std::vector<ParametersT<Real>> parameters(frame_count);
-        uint64_t max_cell_count = 0;
-        Real max_expanded_radius = Real(0);
-        for (uint32_t atom = 0; atom < atom_count; ++atom) {
-            if (!std::isfinite(radii[atom]) || radii[atom] <= 0.0f) {
-                throw std::runtime_error("radii must be finite and positive");
-            }
-            max_expanded_radius = std::max(
-                max_expanded_radius,
-                static_cast<Real>(radii[atom] + probe_radius));
-        }
-        const Real cell_size = Real(2) * max_expanded_radius;
-        double t_pack = 0, t_shadow = 0;
-        for (uint32_t frame = 0; frame < frame_count; ++frame) {
-            const auto tp0 = std::chrono::steady_clock::now();
-            Real min_x = std::numeric_limits<Real>::infinity();
-            Real min_y = min_x;
-            Real min_z = min_x;
-            Real max_x = -min_x;
-            Real max_y = -min_x;
-            Real max_z = -min_x;
-            for (uint32_t atom = 0; atom < atom_count; ++atom) {
-                const size_t input = 3ull * (static_cast<size_t>(frame) * atom_count + atom);
-                const Real x = static_cast<Real>(frame_xyz[input]);
-                const Real y = static_cast<Real>(frame_xyz[input + 1u]);
-                const Real z = static_cast<Real>(frame_xyz[input + 2u]);
-                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-                    throw std::runtime_error("frame coordinates must be finite");
-                }
-                atoms[static_cast<size_t>(frame) * atom_count + atom] =
-                    {x, y, z, static_cast<Real>(radii[atom])};
-                min_x = std::min(min_x, x);
-                min_y = std::min(min_y, y);
-                min_z = std::min(min_z, z);
-                max_x = std::max(max_x, x);
-                max_y = std::max(max_y, y);
-                max_z = std::max(max_z, z);
-            }
-            const auto tp1 = std::chrono::steady_clock::now();
-            if (host_shadow) {
-                /* Grid-local FP32 shadow; see calculate(). */
-                /* Read the source coordinates again rather than the staging
-                 * records: staging memory may be uncached for the host. */
-                for (uint32_t atom = 0; atom < atom_count; ++atom) {
-                    const size_t slot = static_cast<size_t>(frame) * atom_count + atom;
-                    const size_t input = 3ull * slot;
-                    const double expanded = radii[atom] + probe_radius;
-                    shadow[slot] = {(float)(static_cast<Real>(frame_xyz[input]) - min_x),
-                                    (float)(static_cast<Real>(frame_xyz[input + 1u]) - min_y),
-                                    (float)(static_cast<Real>(frame_xyz[input + 2u]) - min_z),
-                                    (float)(expanded * expanded)};
-                }
-            }
-            const auto tp2 = std::chrono::steady_clock::now();
-            t_pack += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
-            t_shadow += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
-            auto dimension = [cell_size](Real minimum, Real maximum) {
-                const double value = std::floor((static_cast<double>(maximum) - minimum) /
-                                                cell_size) + 1.0;
-                if (value < 1.0 || value > std::numeric_limits<uint32_t>::max()) {
-                    throw std::runtime_error("invalid frame cell-grid dimension");
-                }
-                return static_cast<uint32_t>(value);
-            };
-            const uint32_t dim_x = dimension(min_x, max_x);
-            const uint32_t dim_y = dimension(min_y, max_y);
-            const uint32_t dim_z = dimension(min_z, max_z);
-            const uint64_t cells = static_cast<uint64_t>(dim_x) * dim_y * dim_z;
-            if (cells == 0 || cells > kMaxCells) {
-                throw std::runtime_error("frame cell grid is too large");
-            }
-            max_cell_count = std::max(max_cell_count, cells);
-            parameters[frame] = {atom_count, resolution, center_count, 0u,
-                                 dim_x, dim_y, dim_z,
-                                 static_cast<Real>(probe_radius), cell_size,
-                                 min_x, min_y, min_z,
-                                 static_cast<Real>(sr_hybrid
-                                     ? sr_hybrid_margin(
-                                           static_cast<double>(cell_size),
-                                           dim_x, dim_y, dim_z)
-                                     : 0.0)};
-        }
-        if (lee_richards) {
-            points[0] = {};
-        } else {
-            for (uint32_t point = 0; point < resolution; ++point) {
-                points[point] = {
-                    static_cast<Real>(sphere_xyz[3u * point]),
-                    static_cast<Real>(sphere_xyz[3u * point + 1u]),
-                    static_cast<Real>(sphere_xyz[3u * point + 2u]), Real(0)};
-            }
-        }
-        for (uint32_t center = 0; center < center_count; ++center) {
-            centers[center] = requested_centers == nullptr ? center : requested_centers[center];
-            if (centers[center] >= atom_count) {
-                throw std::runtime_error("center index is outside atom array");
-            }
-        }
-
-        const VkDeviceSize atom_bytes = sizeof(Vec4T<Real>) * (VkDeviceSize)atom_count;
-        const VkDeviceSize point_storage_bytes = lee_richards
-            ? sizeof(Real) * static_cast<uint64_t>(center_count) * resolution
-            : sizeof(Vec4T<Real>) * points.size();
-        const VkDeviceSize head_bytes = sizeof(int32_t) * max_cell_count;
-        const VkDeviceSize next_bytes = sizeof(int32_t) * (VkDeviceSize)atom_count;
-        const VkDeviceSize center_bytes = sizeof(uint32_t) * (VkDeviceSize)center_count;
-        const VkDeviceSize area_bytes = sizeof(Real) * (VkDeviceSize)center_count;
-        check_storage_range(context, atom_bytes, "atom buffer");
-        check_storage_range(context, point_storage_bytes, "point buffer");
-        check_storage_range(context, head_bytes, "cell-head buffer");
-        check_storage_range(context, next_bytes, "cell-link buffer");
-        check_storage_range(context, center_bytes, "center buffer");
-        check_storage_range(context, area_bytes, "area buffer");
-
-        const VkMemoryPropertyFlags device_memory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        const VkMemoryPropertyFlags host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        ensure_buffer(context, &context->atoms, sizeof(Vec4T<Real>) * atom_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      device_memory);
-        ensure_buffer(context, &context->points, point_storage_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      device_memory);
-        ensure_buffer(context, &context->cell_counts, sizeof(int32_t) * max_cell_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      device_memory);
-        ensure_buffer(context, &context->heads, sizeof(int32_t) * (max_cell_count + 1u),
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      device_memory);
-        ensure_buffer(context, &context->next, sizeof(int32_t) * atom_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, device_memory);
-        ensure_buffer(context, &context->centers, sizeof(uint32_t) * center_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      device_memory);
-        ensure_buffer(context, &context->areas, sizeof(Real) * center_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                      device_memory);
-        ensure_buffer(context, &context->staging_points,
-                      sizeof(Vec4T<Real>) * points.size(),
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory);
-        ensure_buffer(context, &context->staging_centers, sizeof(uint32_t) * center_count,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory);
-        ensure_buffer(context, &context->staging_areas,
-                      sizeof(Real) * static_cast<uint64_t>(frame_count) * center_count,
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      readback_memory_flags(context->physical));
-        ensure_buffer(context, &context->atoms_shadow,
-                      host_shadow ? sizeof(Vec4T<float>) * atom_count : 4u,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->atoms_shadow_sorted,
-                      sr_hybrid ? sizeof(Vec4T<float>) * atom_count : 4u,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, device_memory);
-        std::memcpy(context->staging_points.mapped, points.data(),
-                    sizeof(Vec4T<Real>) * points.size());
-        std::memcpy(context->staging_centers.mapped, centers.data(),
-                    sizeof(uint32_t) * center_count);
-        if (!lee_richards) {
-            prepare_mask_resources(context, resolution, sphere_xyz, center_count, frame_count,
-                                   requested_centers == nullptr && center_count == atom_count, use_fp64);
-        }
-        update_descriptors(context);
-
-        const auto profile_t1 = std::chrono::steady_clock::now();
-        check(vkResetCommandBuffer(context->command, 0), "vkResetCommandBuffer");
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(vkBeginCommandBuffer(context->command, &begin), "vkBeginCommandBuffer");
-        record_mask_table_upload(context);
-        VkBufferCopy point_copy{0, 0, sizeof(Vec4T<Real>) * points.size()};
-        VkBufferCopy center_copy{0, 0, sizeof(uint32_t) * center_count};
-        if (!lee_richards) {
-            /* See calculate(): the LR points binding is slice scratch and can
-             * be smaller than one Vec4. */
-            vkCmdCopyBuffer(context->command, context->staging_points.handle,
-                            context->points.handle, 1, &point_copy);
-        }
-        vkCmdCopyBuffer(context->command, context->staging_centers.handle,
-                        context->centers.handle, 1, &center_copy);
-
-        for (uint32_t frame = 0; frame < frame_count; ++frame) {
-            const uint64_t cell_count = static_cast<uint64_t>(parameters[frame].dim_x) *
-                                        parameters[frame].dim_y * parameters[frame].dim_z;
-            VkBufferCopy atom_copy{
-                sizeof(Vec4T<Real>) * static_cast<uint64_t>(frame) * atom_count,
-                0, sizeof(Vec4T<Real>) * atom_count};
-            vkCmdCopyBuffer(context->command, context->staging_atoms.handle,
-                            context->atoms.handle, 1, &atom_copy);
-            if (host_shadow) {
-                VkBufferCopy shadow_copy{
-                    sizeof(Vec4T<float>) * static_cast<uint64_t>(frame) * atom_count,
-                    0, sizeof(Vec4T<float>) * atom_count};
-                vkCmdCopyBuffer(context->command,
-                                context->staging_atoms_shadow.handle,
-                                context->atoms_shadow.handle, 1, &shadow_copy);
-            }
-            record_cell_list_build(context, parameters[frame], atom_count, cell_count, use_fp64, sr_hybrid);
-            if (lee_richards) {
-                vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                  use_fp64 ? context->lr_fp64_pipeline
-                                           : context->lr_pipeline);
-                const uint64_t slices = static_cast<uint64_t>(center_count) * resolution;
-                dispatch_chunked(context, parameters[frame],
-                                 (slices + kSrThreads - 1u) / kSrThreads,
-                                 kSrThreads);
-                VkMemoryBarrier slice_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-                slice_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                slice_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                vkCmdPipelineBarrier(context->command,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                                     &slice_barrier, 0, nullptr, 0, nullptr);
-                vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                  use_fp64 ? context->lr_reduce_fp64_pipeline
-                                           : context->lr_reduce_pipeline);
-                dispatch_chunked(context, parameters[frame],
-                                 (center_count + kSrThreads - 1u) / kSrThreads,
-                                 kSrThreads);
-            } else {
-                vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                  select_sr_pipeline(context, resolution, use_fp64));
-                dispatch_chunked(context, parameters[frame],
-                                 (center_count + context->sr_atoms_per_group - 1u) /
-                                     context->sr_atoms_per_group,
-                                 context->sr_atoms_per_group);
-            }
-            VkMemoryBarrier compute_to_transfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            compute_to_transfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            compute_to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
-                                 &compute_to_transfer, 0, nullptr, 0, nullptr);
-            VkBufferCopy area_copy{0,
-                sizeof(Real) * static_cast<uint64_t>(frame) * center_count,
-                sizeof(Real) * center_count};
-            vkCmdCopyBuffer(context->command, context->areas.handle,
-                            context->staging_areas.handle, 1, &area_copy);
-        }
-        VkMemoryBarrier host_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        host_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        host_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_barrier,
-                             0, nullptr, 0, nullptr);
-        check(vkEndCommandBuffer(context->command), "vkEndCommandBuffer");
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &context->command;
-        poison_readback(&context->staging_areas,
-                        sizeof(Real) * static_cast<VkDeviceSize>(frame_count) * center_count);
-        check(vkQueueSubmit(context->queue, 1, &submit, VK_NULL_HANDLE),
-              "vkQueueSubmit");
-        check(vkQueueWaitIdle(context->queue), "vkQueueWaitIdle");
-        const auto profile_t2 = std::chrono::steady_clock::now();
-        mask_tuning_record(context, std::chrono::duration<double>(profile_t2 - profile_t1).count(), frame_count);
-        const Real *areas = static_cast<const Real *>(context->staging_areas.mapped);
-        const size_t result_count = static_cast<size_t>(frame_count) * center_count;
-        require_readback(areas, result_count);
-        for (size_t result = 0; result < result_count; ++result) {
-            frame_sasa[result] = lee_richards
-                ? static_cast<double>(areas[result])
-                : sr_count_to_area(static_cast<double>(areas[result]),
-                                   radii[centers[result % center_count]],
-                                   probe_radius, resolution);
-        }
-        if (lee_richards) {
-            for (uint32_t frame = 0; frame < frame_count; ++frame) {
-                recompute_nan_lee_richards(
-                    frame_xyz + 3ull * static_cast<size_t>(frame) * atom_count,
-                    radii, atom_count, resolution, probe_radius,
-                    centers.data(), center_count,
-                    frame_sasa + static_cast<size_t>(frame) * center_count);
-            }
-        }
-        if (std::getenv("FASTSASA_VK_PROFILE") != nullptr) {
-            const auto profile_t3 = std::chrono::steady_clock::now();
-            const auto ms = [](auto a, auto b) {
-                return std::chrono::duration<double, std::milli>(b - a).count();
-            };
-            std::fprintf(stderr,
-                         "vk frames=%u atoms=%u host_prep %.3f ms (pack %.3f shadow %.3f), record+gpu %.3f ms, readback %.3f ms\n",
-                         frame_count, atom_count, ms(profile_t0, profile_t1), t_pack, t_shadow,
-                         ms(profile_t1, profile_t2), ms(profile_t2, profile_t3));
-        }
-        context->error.clear();
-        return 0;
-    } catch (const std::exception &error) {
-        context->error = error.what();
-        return 1;
-    }
-}
-
-/* Same 9 bindings as update_descriptors(), except binding 5 points at
- * exposed_points/staging_exposed_points instead of areas/staging_areas.
- * Kept as its own function (not a parameter added to update_descriptors())
- * so the SASA path's binding wiring is untouched by this addition. */
-void update_descriptors_exposed_points(fastsasa_vk_context *context)
-{
-    Buffer *buffers[9] = {&context->atoms, &context->points, &context->heads,
-                          &context->next, &context->centers, &context->exposed_points,
-                          &context->atoms_shadow, &context->cell_counts,
-                          &context->atoms_shadow_sorted};
-    VkDescriptorBufferInfo infos[9]{};
-    VkWriteDescriptorSet writes[9]{};
-    for (uint32_t i = 0; i < 9; ++i) {
-        infos[i] = {buffers[i]->handle, 0, buffers[i]->capacity};
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = context->descriptor_set;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[i].pBufferInfo = &infos[i];
-    }
-    vkUpdateDescriptorSets(context->device, 9, writes, 0, nullptr);
+    return 0;
 }
 
 /*
@@ -1861,10 +2117,8 @@ void update_descriptors_exposed_points(fastsasa_vk_context *context)
  * calc atom's surface points are wanted - and the output is the full
  * per-point exposed/buried mask (matching fastsasa_cpu_exposed_points()'s
  * layout exactly: exposed[atom * point_count + point]), not a reduced area.
- * That is why this does not reuse calculate<Real>(), which is coupled to the
- * SASA-area reduction: it reuses the same cell-list-build and buffer-growth
- * helpers calculate<Real>() uses, so the two paths cannot silently drift
- * apart on cell-grid construction, but owns its own dispatch and buffers.
+ * It shares the cell-list build and staging helpers of the other
+ * calculations, so the grid construction cannot silently drift apart.
  */
 int calculate_exposed_points(fastsasa_vk_context *context,
                              const double *xyz,
@@ -1880,7 +2134,7 @@ int calculate_exposed_points(fastsasa_vk_context *context,
 {
     if (context == nullptr || radii == nullptr ||
         (xyz == nullptr && (x == nullptr || y == nullptr || z == nullptr)) ||
-        sphere_xyz == nullptr || exposed == nullptr || atom_count == 0 ||
+        sphere_xyz == nullptr || exposed == nullptr || atom_count == 0 || atom_count > kMaxAtoms ||
         point_count == 0 || !std::isfinite(probe_radius) || probe_radius < 0.0) {
         if (context != nullptr) context->error = "invalid exposed-point arguments";
         return 1;
@@ -1892,184 +2146,49 @@ int calculate_exposed_points(fastsasa_vk_context *context,
     }
 
     try {
-        std::vector<Vec4T<double>> atoms(atom_count);
-        std::vector<Vec4T<float>> shadow(atom_count);
-        std::vector<Vec4T<double>> points(point_count);
-        std::vector<uint32_t> centers(atom_count);
-        double min_x = std::numeric_limits<double>::infinity();
-        double min_y = min_x;
-        double min_z = min_x;
-        double max_x = -min_x;
-        double max_y = -min_x;
-        double max_z = -min_x;
-        double max_expanded_radius = 0.0;
-        for (uint32_t i = 0; i < atom_count; ++i) {
-            const double px = xyz != nullptr ? xyz[3u * i] : x[i];
-            const double py = xyz != nullptr ? xyz[3u * i + 1u] : y[i];
-            const double pz = xyz != nullptr ? xyz[3u * i + 2u] : z[i];
-            const double radius = radii[i];
-            if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) ||
-                !std::isfinite(radius) || radius <= 0.0) {
-                throw std::runtime_error("coordinates and radii must be finite; radii must be positive");
-            }
-            atoms[i] = {px, py, pz, radius};
-            min_x = std::min(min_x, px);
-            min_y = std::min(min_y, py);
-            min_z = std::min(min_z, pz);
-            max_x = std::max(max_x, px);
-            max_y = std::max(max_y, py);
-            max_z = std::max(max_z, pz);
-            max_expanded_radius = std::max(max_expanded_radius, radius + probe_radius);
-            centers[i] = i;
-        }
-        for (uint32_t i = 0; i < atom_count; ++i) {
-            const double expanded = atoms[i].w + probe_radius;
-            shadow[i] = {(float)(atoms[i].x - min_x), (float)(atoms[i].y - min_y),
-                        (float)(atoms[i].z - min_z), (float)(expanded * expanded)};
-        }
-        for (uint32_t i = 0; i < point_count; ++i) {
-            points[i] = {sphere_xyz[3u * i], sphere_xyz[3u * i + 1u],
-                        sphere_xyz[3u * i + 2u], 0.0};
-        }
-
-        const double cell_size = 2.0 * max_expanded_radius;
-        auto dimension = [cell_size](double minimum, double maximum) {
-            const double cells = std::floor((maximum - minimum) / cell_size) + 1.0;
-            if (cells < 1.0 || cells > std::numeric_limits<uint32_t>::max()) {
-                throw std::runtime_error("invalid cell-grid dimension");
-            }
-            return static_cast<uint32_t>(cells);
-        };
-        const uint32_t dim_x = dimension(min_x, max_x);
-        const uint32_t dim_y = dimension(min_y, max_y);
-        const uint32_t dim_z = dimension(min_z, max_z);
-        const uint64_t cell_count = static_cast<uint64_t>(dim_x) * dim_y * dim_z;
-        if (cell_count == 0 || cell_count > kMaxCells) {
-            throw std::runtime_error("cell grid is too large; unwrap or filter sparse coordinates");
-        }
-
-        const VkDeviceSize atom_bytes = sizeof(Vec4T<double>) * (VkDeviceSize)atom_count;
-        const VkDeviceSize point_storage_bytes = sizeof(Vec4T<double>) * points.size();
-        const VkDeviceSize head_bytes = sizeof(int32_t) * cell_count;
-        const VkDeviceSize next_bytes = sizeof(int32_t) * (VkDeviceSize)atom_count;
-        const VkDeviceSize center_bytes = sizeof(uint32_t) * (VkDeviceSize)atom_count;
-        const VkDeviceSize shadow_bytes = sizeof(Vec4T<float>) * (VkDeviceSize)atom_count;
+        Lane &lane = context->lanes[0];
+        const std::vector<uint32_t> centers = center_list(nullptr, atom_count, atom_count);
+        const double *const planar[3] = {x, y, z};
+        const FrameGrid grid = stage_single_frame<double>(
+            context, lane,
+            [xyz, &planar](uint32_t atom, int axis) {
+                return xyz != nullptr ? xyz[3u * static_cast<size_t>(atom) + axis] : planar[axis][atom];
+            },
+            radii, atom_count, probe_radius);
+        const SharedLayout shared = stage_shared<double>(context, sphere_xyz, point_count, centers, radii,
+                                                         atom_count, probe_radius, false);
         const VkDeviceSize exposed_bytes = sizeof(uint32_t) *
-            (VkDeviceSize)atom_count * (VkDeviceSize)point_count;
-        check_storage_range(context, atom_bytes, "atom buffer");
-        check_storage_range(context, point_storage_bytes, "point buffer");
-        check_storage_range(context, head_bytes, "cell-head buffer");
-        check_storage_range(context, next_bytes, "cell-link buffer");
-        check_storage_range(context, center_bytes, "center buffer");
+            static_cast<VkDeviceSize>(atom_count) * static_cast<VkDeviceSize>(point_count);
         check_storage_range(context, exposed_bytes, "exposed-point buffer");
-
-        const VkMemoryPropertyFlags device_memory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        const VkMemoryPropertyFlags host_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        ensure_buffer(context, &context->atoms, atom_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->points, point_storage_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->cell_counts, sizeof(int32_t) * cell_count,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      device_memory);
-        ensure_buffer(context, &context->heads, sizeof(int32_t) * (cell_count + 1u),
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->next, next_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, device_memory);
-        ensure_buffer(context, &context->centers, center_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->exposed_points, exposed_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, device_memory);
-        ensure_buffer(context, &context->staging_atoms, atom_bytes,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, readback_memory_flags(context->physical));
-        ensure_buffer(context, &context->staging_points, point_storage_bytes,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory);
-        ensure_buffer(context, &context->staging_centers, center_bytes,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_memory);
-        ensure_buffer(context, &context->staging_exposed_points, exposed_bytes,
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        ensure_buffer(context, &context->exposed_points, exposed_bytes, kReadback, kDeviceMemory);
+        ensure_buffer(context, &context->staging_exposed_points, exposed_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       readback_memory_flags(context->physical));
-        ensure_buffer(context, &context->atoms_shadow, shadow_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, device_memory);
-        ensure_buffer(context, &context->atoms_shadow_sorted, shadow_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, device_memory);
-        ensure_buffer(context, &context->staging_atoms_shadow, shadow_bytes,
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, readback_memory_flags(context->physical));
-
-        std::memcpy(context->staging_atoms_shadow.mapped, shadow.data(), shadow_bytes);
-        std::memcpy(context->staging_atoms.mapped, atoms.data(), atom_bytes);
-        std::memcpy(context->staging_points.mapped, points.data(), point_storage_bytes);
-        std::memcpy(context->staging_centers.mapped, centers.data(), center_bytes);
-        update_descriptors_exposed_points(context);
+        write_descriptor_set(context, lane, context->points, context->exposed_points);
 
         const ParametersT<double> parameters{
-            atom_count, point_count, atom_count, 0u, dim_x, dim_y, dim_z,
-            probe_radius, cell_size, min_x, min_y, min_z,
-            sr_hybrid_margin(cell_size, dim_x, dim_y, dim_z)};
-        check(vkResetCommandBuffer(context->command, 0), "vkResetCommandBuffer");
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(vkBeginCommandBuffer(context->command, &begin), "vkBeginCommandBuffer");
-
-        VkBufferCopy atom_copy{0, 0, atom_bytes};
-        VkBufferCopy shadow_copy{0, 0, shadow_bytes};
-        VkBufferCopy point_copy{0, 0, point_storage_bytes};
-        VkBufferCopy center_copy{0, 0, center_bytes};
-        vkCmdCopyBuffer(context->command, context->staging_atoms.handle,
-                        context->atoms.handle, 1, &atom_copy);
-        vkCmdCopyBuffer(context->command, context->staging_atoms_shadow.handle,
-                        context->atoms_shadow.handle, 1, &shadow_copy);
-        vkCmdCopyBuffer(context->command, context->staging_points.handle,
-                        context->points.handle, 1, &point_copy);
-        vkCmdCopyBuffer(context->command, context->staging_centers.handle,
-                        context->centers.handle, 1, &center_copy);
-        record_cell_list_build(context, parameters, atom_count, cell_count,
-                               /*use_fp64=*/true, /*gather_shadow=*/true);
-
-        vkCmdBindPipeline(context->command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          context->sr_exposed_points_fp64_pipeline);
+            atom_count, point_count, atom_count, 0u, grid.dims[0], grid.dims[1], grid.dims[2], atom_count,
+            atom_count, probe_radius, grid.cell_size,
+            sr_hybrid_margin(grid.cell_size, grid.dims[0], grid.dims[1], grid.dims[2])};
+        begin_commands(context, lane);
+        record_single_frame(context, lane, shared, grid, parameters);
+        bind_program(context, lane, kProgramExposed);
         /* One workgroup per atom, matching the non-subgroup SR dispatch
          * geometry exactly (indices_per_group=1). */
-        dispatch_chunked(context, parameters, atom_count, 1u);
+        dispatch_chunked(context, lane.command, parameters, atom_count, 1u);
+        record_readback(lane, context->exposed_points, &context->staging_exposed_points, exposed_bytes);
+        submit_commands(context, lane);
+        wait_for_lane(context, lane);
 
-        VkMemoryBarrier output_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        output_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        output_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &output_barrier,
-                             0, nullptr, 0, nullptr);
-        VkBufferCopy exposed_copy{0, 0, exposed_bytes};
-        vkCmdCopyBuffer(context->command, context->exposed_points.handle,
-                        context->staging_exposed_points.handle, 1, &exposed_copy);
-        VkMemoryBarrier host_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        host_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        host_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(context->command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_barrier,
-                             0, nullptr, 0, nullptr);
-        check(vkEndCommandBuffer(context->command), "vkEndCommandBuffer");
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &context->command;
-        check(vkQueueSubmit(context->queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
-        check(vkQueueWaitIdle(context->queue), "vkQueueWaitIdle");
-
-        const uint32_t *bits =
-            static_cast<const uint32_t *>(context->staging_exposed_points.mapped);
-        const size_t total_points = (size_t)atom_count * (size_t)point_count;
-        for (size_t i = 0; i < total_points; ++i) {
-            exposed[i] = bits[i] != 0u ? (unsigned char)1 : (unsigned char)0;
-        }
+        const size_t total_points = static_cast<size_t>(atom_count) * point_count;
+        FlagJob job{static_cast<const uint32_t *>(context->staging_exposed_points.mapped), exposed, total_points,
+                    {false}};
+        run_host_blocks((total_points + kHostBlock - 1u) / kHostBlock, total_points, flag_block, &job);
+        if (job.unfinished) throw_unfinished();
+        finish_counts(lane);
         context->error.clear();
         return 0;
     } catch (const std::exception &error) {
+        abandon_launches(context);
         context->error = error.what();
         return 1;
     }
@@ -2114,107 +2233,26 @@ extern "C" void fastsasa_vk_context_free(fastsasa_vk_context *context)
 {
     if (context == nullptr) return;
     if (context->device != VK_NULL_HANDLE) vkDeviceWaitIdle(context->device);
-    destroy_buffer(context, &context->staging_atoms_shadow);
-    destroy_buffer(context, &context->mask_params);
-    destroy_buffer(context, &context->mask_table);
-    destroy_buffer(context, &context->staging_mask_table);
-    destroy_buffer(context, &context->mask_pending);
-    destroy_buffer(context, &context->mask_pending_slot);
-    destroy_buffer(context, &context->placeholder);
-    if (context->profile_pool != VK_NULL_HANDLE) vkDestroyQueryPool(context->device, context->profile_pool, nullptr);
-    for (int pr = 0; pr < 2; ++pr) for (int w = 0; w < 4; ++w) {
-        if (context->sr_mask_pipeline[pr][w] != VK_NULL_HANDLE) vkDestroyPipeline(context->device, context->sr_mask_pipeline[pr][w], nullptr);
-        if (context->sr_mask_shader[pr][w] != VK_NULL_HANDLE) vkDestroyShaderModule(context->device, context->sr_mask_shader[pr][w], nullptr);
+    for (Buffer *buffer : {&context->mask_params, &context->mask_table, &context->staging_mask_table,
+                           &context->points, &context->centers, &context->atom_radii, &context->shadow_r2,
+                           &context->staging_shared, &context->lr_slices, &context->exposed_points,
+                           &context->staging_exposed_points, &context->placeholder}) {
+        destroy_buffer(context, buffer);
     }
-    destroy_buffer(context, &context->atoms_shadow);
-    destroy_buffer(context, &context->staging_exposed_points);
-    destroy_buffer(context, &context->exposed_points);
-    destroy_buffer(context, &context->staging_areas);
-    destroy_buffer(context, &context->staging_centers);
-    destroy_buffer(context, &context->staging_points);
-    destroy_buffer(context, &context->staging_atoms);
-    destroy_buffer(context, &context->areas);
-    destroy_buffer(context, &context->centers);
-    destroy_buffer(context, &context->next);
-    destroy_buffer(context, &context->heads);
-    destroy_buffer(context, &context->cell_counts);
-    destroy_buffer(context, &context->atoms_shadow_sorted);
-    destroy_buffer(context, &context->points);
-    destroy_buffer(context, &context->atoms);
+    for (fastsasa_vk_context::Lane &lane : context->lanes) {
+        for (Buffer *buffer : {&lane.atoms, &lane.coords, &lane.origins, &lane.heads, &lane.next, &lane.cell_counts,
+                               &lane.atoms_shadow_sorted, &lane.areas, &lane.mask_pending, &lane.mask_pending_slot,
+                               &lane.staging_atoms, &lane.staging_areas}) {
+            destroy_buffer(context, buffer);
+        }
+        if (lane.fence != VK_NULL_HANDLE) vkDestroyFence(context->device, lane.fence, nullptr);
+        if (lane.profile_pool != VK_NULL_HANDLE) vkDestroyQueryPool(context->device, lane.profile_pool, nullptr);
+    }
+    for (VkPipeline created : context->pipelines) {
+        if (created != VK_NULL_HANDLE) vkDestroyPipeline(context->device, created, nullptr);
+    }
     if (context->command_pool != VK_NULL_HANDLE)
         vkDestroyCommandPool(context->device, context->command_pool, nullptr);
-    if (context->sr64_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->sr64_pipeline, nullptr);
-    if (context->sr_sg_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->sr_sg_pipeline, nullptr);
-    if (context->sr32_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->sr32_pipeline, nullptr);
-    if (context->lr_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->lr_pipeline, nullptr);
-    if (context->lr_reduce_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->lr_reduce_pipeline, nullptr);
-    if (context->count_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->count_pipeline, nullptr);
-    if (context->scan_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->scan_pipeline, nullptr);
-    if (context->fill_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->fill_pipeline, nullptr);
-    if (context->gather_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->gather_pipeline, nullptr);
-    if (context->gather_fp64_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->gather_fp64_pipeline, nullptr);
-    if (context->sr_fp64_64_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->sr_fp64_64_pipeline, nullptr);
-    if (context->sr_fp64_sg_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->sr_fp64_sg_pipeline, nullptr);
-    if (context->sr_fp64_32_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->sr_fp64_32_pipeline, nullptr);
-    if (context->lr_fp64_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->lr_fp64_pipeline, nullptr);
-    if (context->lr_reduce_fp64_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->lr_reduce_fp64_pipeline, nullptr);
-    if (context->count_fp64_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->count_fp64_pipeline, nullptr);
-    if (context->fill_fp64_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->fill_fp64_pipeline, nullptr);
-    if (context->sr_exposed_points_fp64_pipeline != VK_NULL_HANDLE)
-        vkDestroyPipeline(context->device, context->sr_exposed_points_fp64_pipeline, nullptr);
-    if (context->sr64_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->sr64_shader, nullptr);
-    if (context->sr_sg_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->sr_sg_shader, nullptr);
-    if (context->sr32_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->sr32_shader, nullptr);
-    if (context->lr_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->lr_shader, nullptr);
-    if (context->lr_reduce_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->lr_reduce_shader, nullptr);
-    if (context->count_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->count_shader, nullptr);
-    if (context->scan_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->scan_shader, nullptr);
-    if (context->fill_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->fill_shader, nullptr);
-    if (context->gather_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->gather_shader, nullptr);
-    if (context->gather_fp64_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->gather_fp64_shader, nullptr);
-    if (context->sr_fp64_64_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->sr_fp64_64_shader, nullptr);
-    if (context->sr_fp64_sg_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->sr_fp64_sg_shader, nullptr);
-    if (context->sr_fp64_32_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->sr_fp64_32_shader, nullptr);
-    if (context->lr_fp64_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->lr_fp64_shader, nullptr);
-    if (context->lr_reduce_fp64_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->lr_reduce_fp64_shader, nullptr);
-    if (context->count_fp64_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->count_fp64_shader, nullptr);
-    if (context->fill_fp64_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->fill_fp64_shader, nullptr);
-    if (context->sr_exposed_points_fp64_shader != VK_NULL_HANDLE)
-        vkDestroyShaderModule(context->device, context->sr_exposed_points_fp64_shader, nullptr);
     if (context->pipeline_layout != VK_NULL_HANDLE)
         vkDestroyPipelineLayout(context->device, context->pipeline_layout, nullptr);
     if (context->descriptor_pool != VK_NULL_HANDLE)
@@ -2257,6 +2295,12 @@ extern "C" int fastsasa_vk_supports_fp64(const fastsasa_vk_context *context)
     return context != nullptr && context->shader_float64 ? 1 : 0;
 }
 
+extern "C" int fastsasa_vk_supports_fp64_sr(const fastsasa_vk_context *context)
+{
+    /* With FP64 shaders or, without them, the certified FP32 ones. */
+    return context != nullptr ? 1 : 0;
+}
+
 static int require_precision(fastsasa_vk_context *context, int use_fp64)
 {
     if (context == nullptr) return 0;
@@ -2269,6 +2313,60 @@ static int require_precision(fastsasa_vk_context *context, int use_fp64)
     return 1;
 }
 
+/* Whether an FP64 Shrake-Rupley run takes the certified FP32 shaders:
+ * always without shaderFloat64; otherwise only on request
+ * (FASTSASA_VK_SR_FP64=certified). */
+static bool certified_fp64(const fastsasa_vk_context *context)
+{
+    if (!fastsasa_vk_supports_fp64(context)) return true;
+    const char *value = std::getenv("FASTSASA_VK_SR_FP64");
+    return value != nullptr && std::strcmp(value, "certified") == 0;
+}
+
+static int shrake_rupley(fastsasa_vk_context *context,
+                         const double *frame_xyz,
+                         const double *radii,
+                         uint32_t frame_count,
+                         uint32_t atom_count,
+                         const double *sphere_xyz,
+                         uint32_t point_count,
+                         double probe_radius,
+                         const uint32_t *center_indices,
+                         uint32_t center_count,
+                         int use_fp64,
+                         double *frame_sasa)
+{
+    if (context == nullptr) return 1;
+    if (use_fp64 && !certified_fp64(context)) {
+        return calculate_shrake_rupley<double>(context, frame_xyz, radii, frame_count, atom_count, sphere_xyz,
+                                               point_count, probe_radius, center_indices, center_count,
+                                               frame_sasa, false);
+    }
+    return calculate_shrake_rupley<float>(context, frame_xyz, radii, frame_count, atom_count, sphere_xyz,
+                                          point_count, probe_radius, center_indices, center_count,
+                                          frame_sasa, use_fp64 != 0);
+}
+
+static int lee_richards(fastsasa_vk_context *context,
+                        const double *frame_xyz,
+                        const double *radii,
+                        uint32_t frame_count,
+                        uint32_t atom_count,
+                        uint32_t slice_count,
+                        double probe_radius,
+                        const uint32_t *center_indices,
+                        uint32_t center_count,
+                        int use_fp64,
+                        double *frame_sasa)
+{
+    if (!require_precision(context, use_fp64)) return 1;
+    return use_fp64
+        ? calculate_lee_richards_frames<double>(context, frame_xyz, radii, frame_count, atom_count, slice_count,
+                                                probe_radius, center_indices, center_count, frame_sasa)
+        : calculate_lee_richards_frames<float>(context, frame_xyz, radii, frame_count, atom_count, slice_count,
+                                               probe_radius, center_indices, center_count, frame_sasa);
+}
+
 extern "C" int fastsasa_vk_sr(fastsasa_vk_context *context,
                              const double *xyz,
                              const double *radii,
@@ -2279,14 +2377,8 @@ extern "C" int fastsasa_vk_sr(fastsasa_vk_context *context,
                              int use_fp64,
                              double *sasa)
 {
-    if (!require_precision(context, use_fp64)) return 1;
-    return use_fp64
-        ? calculate<double>(context, xyz, radii, atom_count, sphere_xyz,
-                            point_count, probe_radius, nullptr, atom_count,
-                            sasa, false)
-        : calculate<float>(context, xyz, radii, atom_count, sphere_xyz,
-                           point_count, probe_radius, nullptr, atom_count,
-                           sasa, false);
+    return shrake_rupley(context, xyz, radii, 1u, atom_count, sphere_xyz, point_count, probe_radius,
+                         nullptr, atom_count, use_fp64, sasa);
 }
 
 extern "C" int fastsasa_vk_sr_exposed_points(fastsasa_vk_context *context,
@@ -2321,14 +2413,8 @@ extern "C" int fastsasa_vk_sr_centers(fastsasa_vk_context *context,
         if (context != nullptr) context->error = "center_indices is null";
         return 1;
     }
-    if (!require_precision(context, use_fp64)) return 1;
-    return use_fp64
-        ? calculate<double>(context, xyz, radii, atom_count, sphere_xyz,
-                            point_count, probe_radius, center_indices,
-                            center_count, sasa, false)
-        : calculate<float>(context, xyz, radii, atom_count, sphere_xyz,
-                           point_count, probe_radius, center_indices,
-                           center_count, sasa, false);
+    return shrake_rupley(context, xyz, radii, 1u, atom_count, sphere_xyz, point_count, probe_radius,
+                         center_indices, center_count, use_fp64, sasa);
 }
 
 extern "C" int fastsasa_vk_lee_richards(fastsasa_vk_context *context,
@@ -2340,14 +2426,8 @@ extern "C" int fastsasa_vk_lee_richards(fastsasa_vk_context *context,
                                        int use_fp64,
                                        double *sasa)
 {
-    if (!require_precision(context, use_fp64)) return 1;
-    return use_fp64
-        ? calculate<double>(context, xyz, radii, atom_count, nullptr,
-                            slice_count, probe_radius, nullptr, atom_count,
-                            sasa, true)
-        : calculate<float>(context, xyz, radii, atom_count, nullptr,
-                           slice_count, probe_radius, nullptr, atom_count,
-                           sasa, true);
+    return lee_richards(context, xyz, radii, 1u, atom_count, slice_count, probe_radius,
+                        nullptr, atom_count, use_fp64, sasa);
 }
 
 extern "C" int fastsasa_vk_lee_richards_centers(fastsasa_vk_context *context,
@@ -2365,14 +2445,8 @@ extern "C" int fastsasa_vk_lee_richards_centers(fastsasa_vk_context *context,
         if (context != nullptr) context->error = "center_indices is null";
         return 1;
     }
-    if (!require_precision(context, use_fp64)) return 1;
-    return use_fp64
-        ? calculate<double>(context, xyz, radii, atom_count, nullptr,
-                            slice_count, probe_radius, center_indices,
-                            center_count, sasa, true)
-        : calculate<float>(context, xyz, radii, atom_count, nullptr,
-                           slice_count, probe_radius, center_indices,
-                           center_count, sasa, true);
+    return lee_richards(context, xyz, radii, 1u, atom_count, slice_count, probe_radius,
+                        center_indices, center_count, use_fp64, sasa);
 }
 
 extern "C" int fastsasa_vk_sr_frames(fastsasa_vk_context *context,
@@ -2386,16 +2460,8 @@ extern "C" int fastsasa_vk_sr_frames(fastsasa_vk_context *context,
                                     int use_fp64,
                                     double *frame_sasa)
 {
-    if (!require_precision(context, use_fp64)) return 1;
-    return use_fp64
-        ? calculate_frames<double>(context, frame_xyz, radii, frame_count,
-                                   atom_count, sphere_xyz, point_count,
-                                   probe_radius, nullptr, atom_count,
-                                   frame_sasa, false)
-        : calculate_frames<float>(context, frame_xyz, radii, frame_count,
-                                  atom_count, sphere_xyz, point_count,
-                                  probe_radius, nullptr, atom_count,
-                                  frame_sasa, false);
+    return shrake_rupley(context, frame_xyz, radii, frame_count, atom_count, sphere_xyz, point_count, probe_radius,
+                         nullptr, atom_count, use_fp64, frame_sasa);
 }
 
 extern "C" int fastsasa_vk_sr_center_frames(fastsasa_vk_context *context,
@@ -2411,16 +2477,12 @@ extern "C" int fastsasa_vk_sr_center_frames(fastsasa_vk_context *context,
                                            int use_fp64,
                                            double *frame_sasa)
 {
-    if (!require_precision(context, use_fp64)) return 1;
-    return use_fp64
-        ? calculate_frames<double>(context, frame_xyz, radii, frame_count,
-                                   atom_count, sphere_xyz, point_count,
-                                   probe_radius, center_indices, center_count,
-                                   frame_sasa, false)
-        : calculate_frames<float>(context, frame_xyz, radii, frame_count,
-                                  atom_count, sphere_xyz, point_count,
-                                  probe_radius, center_indices, center_count,
-                                  frame_sasa, false);
+    if (center_indices == nullptr) {
+        if (context != nullptr) context->error = "center_indices is null";
+        return 1;
+    }
+    return shrake_rupley(context, frame_xyz, radii, frame_count, atom_count, sphere_xyz, point_count, probe_radius,
+                         center_indices, center_count, use_fp64, frame_sasa);
 }
 
 extern "C" int fastsasa_vk_lee_richards_center_frames(fastsasa_vk_context *context,
@@ -2435,16 +2497,12 @@ extern "C" int fastsasa_vk_lee_richards_center_frames(fastsasa_vk_context *conte
                                                      int use_fp64,
                                                      double *frame_sasa)
 {
-    if (!require_precision(context, use_fp64)) return 1;
-    return use_fp64
-        ? calculate_frames<double>(context, frame_xyz, radii, frame_count,
-                                   atom_count, nullptr, slice_count,
-                                   probe_radius, center_indices, center_count,
-                                   frame_sasa, true)
-        : calculate_frames<float>(context, frame_xyz, radii, frame_count,
-                                  atom_count, nullptr, slice_count,
-                                  probe_radius, center_indices, center_count,
-                                  frame_sasa, true);
+    if (center_indices == nullptr) {
+        if (context != nullptr) context->error = "center_indices is null";
+        return 1;
+    }
+    return lee_richards(context, frame_xyz, radii, frame_count, atom_count, slice_count, probe_radius,
+                        center_indices, center_count, use_fp64, frame_sasa);
 }
 
 extern "C" int fastsasa_vk_lee_richards_frames(fastsasa_vk_context *context,
@@ -2457,14 +2515,6 @@ extern "C" int fastsasa_vk_lee_richards_frames(fastsasa_vk_context *context,
                                               int use_fp64,
                                               double *frame_sasa)
 {
-    if (!require_precision(context, use_fp64)) return 1;
-    return use_fp64
-        ? calculate_frames<double>(context, frame_xyz, radii, frame_count,
-                                   atom_count, nullptr, slice_count,
-                                   probe_radius, nullptr, atom_count,
-                                   frame_sasa, true)
-        : calculate_frames<float>(context, frame_xyz, radii, frame_count,
-                                  atom_count, nullptr, slice_count,
-                                  probe_radius, nullptr, atom_count,
-                                  frame_sasa, true);
+    return lee_richards(context, frame_xyz, radii, frame_count, atom_count, slice_count, probe_radius,
+                        nullptr, atom_count, use_fp64, frame_sasa);
 }

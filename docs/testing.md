@@ -16,6 +16,9 @@ are skipped automatically when no Vulkan compute device is available:
 ctest --test-dir build --output-on-failure -L vulkan
 ```
 
+GPU tests pass as skipped when no device is available. Set
+`FASTSASA_REQUIRE_GPU_TESTS=1` to make a missing device a failure.
+
 Set `FASTSASA_BACKEND=cuda` to exercise CUDA explicitly on a CUDA+Vulkan
 build; normal execution prefers CUDA, then Vulkan.
 
